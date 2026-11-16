@@ -29,7 +29,7 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
-import type { LoopState } from './controller.ts'
+import type { GoalRevisionSource, LoopState } from './controller.ts'
 import type { AgentsModelAudit, GoalModelsMirror } from './schemas.ts'
 
 export type { AgentsModelAudit, GoalModelsMirror } from './schemas.ts'
@@ -94,6 +94,13 @@ export interface GoalView {
   parentGoalId?: string
   /** Set when a revision replaced this goal: the successor's goalId. */
   supersededBy?: string
+  /**
+   * v0.27 message-level origin (docs/message-reference-design.md): the
+   * historical session message this goal was revised from, when the revise
+   * carried a canonical `dsh-session:<id>#seq=<from>[-<to>]` reference.
+   * Client renders it as a back-link chip; absent on goals without one.
+   */
+  source?: GoalRevisionSource
   revisions: GoalRevisionView[]
   /** Every child agent this goal's rounds spawned (v0.14, aggregated). */
   agents?: GoalAgentView[]
@@ -336,6 +343,7 @@ function toGoalView(loop: LoopState, now: number): GoalView {
     ...(loop.subgoal ? { subgoal: loop.subgoal } : {}),
     ...(loop.parentGoalId ? { parentGoalId: loop.parentGoalId } : {}),
     ...(loop.supersededBy ? { supersededBy: loop.supersededBy } : {}),
+    ...(loop.source ? { source: loop.source } : {}),
     revisions: revisions.map((r) => ({ version: r.version, reason: r.reason, at: r.at })),
     ...(Array.isArray(loop.agents) && loop.agents.length > 0
       ? { agents: loop.agents.map(normalizeAgent).filter((a): a is GoalAgentView => a !== undefined) }

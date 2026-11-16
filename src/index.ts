@@ -27,7 +27,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import z from '@deepseek-ai/schemastery'
 import {
-  STATE_DIR, createGoal, decideAbort, foldRound, parseAgentModelSpec, runRound, sanitizeReasoningEffort, startRound, supersedeGoal, writeRevisionLog,
+  STATE_DIR, createGoal, decideAbort, extractRevisionSource, foldRound, normalizeRevisionSource, parseAgentModelSpec, runRound, sanitizeReasoningEffort, startRound, supersedeGoal, writeRevisionLog,
 } from './controller.ts'
 import type {
   AgentsModelAudit, ControllerConfig, ControllerDecision, LoopState, ResumableReason, RoundResult, RolesConfig,
@@ -187,13 +187,23 @@ export interface Config extends ControllerConfig {
   inputPolicy?: 'insert' | 'queue'
   /**
    * Round-settled notice delivery policy for sessions where cybernetics is
-   * effective-on (v0.13.0, default 'insert'): the inner-loop completion notice
-   * (notifyRoundSettled followup) that lands in the next-turn queue while a
-   * round keeps the session agent busy is relocated to next-step (steer), so
-   * the feedback is folded without waiting for the turn to end or a manual
-   * push/collect prompt. 'queue' restores the native next-turn delivery.
+   * effective-on (v0.13.0 default 'insert'; v0.26.0 adds 'decision'):
+   *   - 'insert' (legacy, current default): every settled background round
+   *     sends a <cybernetics_round> collect notice to the session agent
+   *     (steer while running, followup while idle) — the full-notice mode the
+   *     GUI repeatedly surfaces; kept as the backward-compat default so an
+   *     upgrade never changes delivery behavior until the deployment opts in.
+   *   - 'decision' (recommended): the background path folds the round itself
+   *     (foldRound + applyDecision, no session-agent round trip); 'continue'
+   *     decisions chain the next round silently and send NO notice — only
+   *     pause-class decisions (human-input / met / failed / round-cap /
+   *     goal-questionable) produce ONE notice, rendered as a dsh-ui wait card
+   *     when the host supports it. Migration: set noticePolicy='decision' in
+   *     the settings panel; 'insert' remains available to restore v0.13
+   *     behavior at any time.
+   *   - 'queue': native next-turn delivery of the legacy notice (v0.13).
    */
-  noticePolicy?: 'insert' | 'queue'
+  noticePolicy?: 'insert' | 'queue' | 'decision'
   /**
    * Where the status indicators render (v0.19.0, default 'both'): the
    * session-header pill (pill), the composer-dock hint bar (composer), both,
@@ -391,8 +401,8 @@ export const Config = z.object({
    * Round-settled notice delivery policy (v0.13.0, default 'insert'). Volatile:
    * read live at every inbox insertion, same timing as inputPolicy.
    */
-  noticePolicy: z.union(['insert', 'queue'] as const).default('insert').volatile()
-    .description('轮完成通知策略（v0.13.0，缺省 insert）：本会话 cybernetics 生效期间，后台 goal 轮结束产生的内环完成通知（<cybernetics_round>）若排队在 next-turn（session agent 仍在跑），自动重定位为 next-step（steer）即时插入当前回合，免手动推送/等待轮后折叠；queue 恢复原生 next-turn 排队。保存后即时生效。'),
+  noticePolicy: z.union(['insert', 'queue', 'decision'] as const).default('insert').volatile()
+    .description('轮完成通知策略（v0.26.0，缺省 insert 保持向后兼容）：insert=旧版全量通知（每轮结束都向 session agent 插入 <cybernetics_round> 收集通知，GUI 反复铺陈）；decision=按决策分级（推荐）——后台路径直接折叠轮结果，continue 决策静默续轮、零通知，仅 pause 类决策（human-input/met/failed/round-cap/goal-questionable）发一条通知（human-input/met/failed 渲染 dsh-ui 等待卡片，宿主不支持时降级纯文本）；queue=恢复原生 next-turn 排队。迁移路径：设置面板把 insert 改为 decision 即切换；随时可改回 insert 恢复 v0.13 行为。保存后即时生效。'),
   /**
    * Status-indicator location (v0.19.0, default 'both'). Volatile: the client
    * reads it from the live ConfigForm snapshot on every render, so a panel
@@ -439,6 +449,12 @@ interface RunningRound {
   settled?: { stopReason: string; value?: unknown; error?: unknown }
   /** Set once the run has been disposed (cancel-by-revision and collect can race). */
   disposed?: boolean
+  /**
+   * v0.26.0: set while the background decision path folds the settled round
+   * (noticePolicy='decision'); collect returns pending instead of double
+   * folding a round that the background path already owns.
+   */
+  folding?: boolean
 }
 const running = new Map<string, RunningRound>()
 
@@ -526,6 +542,10 @@ function restoreLoop(raw: unknown): LoopState | undefined {
   }
   if (typeof g.parentGoalId === 'string' && g.parentGoalId.length > 0) loop.parentGoalId = g.parentGoalId
   if (typeof g.supersededBy === 'string' && g.supersededBy.length > 0) loop.supersededBy = g.supersededBy
+  // v0.27 message-level origin: restore a well-formed anchor, drop a corrupt
+  // row to "no origin" (normalizeRevisionSource never throws).
+  const restoredSource = normalizeRevisionSource(g.source)
+  if (restoredSource !== undefined) loop.source = restoredSource
   // v0.14 goal-agent records: restore every well-formed entry so the「目标」tab
   // keeps showing a goal's spawned agents across host restarts.
   if (Array.isArray(g.agents)) {
@@ -713,7 +733,15 @@ ALL-GOALS MODE ACTIVE (routing protocol — no exceptions, no in-place analysis)
   (c) old task agent ALREADY FINISHED (goal not running on the board) → just call 'revise'; no abort is
       needed and none is attempted.
   The chosen branch and its reason are recorded in the .cybernetics/revisions-<newGoalId>.jsonl audit
-  line (abort.mode = auto|explicit + basis). Passing abortPrevious explicitly keeps manual control.`
+  line (abort.mode = auto|explicit + basis). Passing abortPrevious explicitly keeps manual control.
+- RULE 5 — MESSAGE-LEVEL REFERENCES (docs/message-reference-design.md): when a revision derives from a
+  historical message, anchor it so the goal lineage stays traceable. Locate the message with
+  graft_read/graft_search (or take the seq from a user-provided reference), confirm the anchor with the
+  user (seq + excerpt), distill its content into the successor goal's brief (the task agent has no
+  conversation history), then pass the anchor explicitly via the 'source' arg { sessionId, fromSeq,
+  toSeq? } — or embed the canonical dsh-session:<id>#seq=<from>[-<to>] text in 'reason' as a fallback.
+  The anchor is stored on the goal board (visible in 'list' and on the「目标」tab) and in the revision
+  audit JSONL; reverse lookup = grep the .cybernetics/revisions-*.jsonl files for the sessionId/seq.`
 
 /**
  * v0.11.0 plan precedence (docs/plan-precedence.md §4.3, design finalized
@@ -1793,15 +1821,21 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
     // Non-cybernetics sessions: zero intervention, native behavior preserved.
     if (!enabledFor(agent.session)) return
     // Act only on messages this deployment relocates: user prompts under
-    // inputPolicy='insert' (outer-loop control insertion, v0.9.0) and our own
-    // inner-loop round-settled notices under noticePolicy='insert' (v0.13.0).
-    // Next-step re-insertions of an already relocated message fall through the
-    // nextTurn membership check below, which also prevents recursion.
+    // inputPolicy='insert' (outer-loop control insertion, v0.9.0), our own
+    // inner-loop round-settled notices under noticePolicy='insert' (v0.13.0,
+    // legacy full-notice kind 'cybernetics'), and the v0.26.0 pause-only
+    // decision notices under noticePolicy='decision' (kind
+    // 'cybernetics-round-notice' — distinguishable by the GUI folding
+    // protocol, docs/protocol.md §GUI folding). Next-step re-insertions of
+    // an already relocated message fall through the nextTurn membership
+    // check below, which also prevents recursion.
     const sourceKind = message?.source?.kind
     const isUserInput =
       sourceKind === 'user' && readConfigField(config.inputPolicy, 'insert') === 'insert'
+    const noticePolicyNow = readConfigField(config.noticePolicy, 'insert')
     const isRoundNotice =
-      sourceKind === 'cybernetics' && readConfigField(config.noticePolicy, 'insert') === 'insert'
+      (sourceKind === 'cybernetics' && noticePolicyNow === 'insert') ||
+      (sourceKind === 'cybernetics-round-notice' && noticePolicyNow === 'decision')
     if (!isUserInput && !isRoundNotice) return
     // Only a RUNNING agent actually queues behind the current turn; an idle
     // agent wakes on the very followup, so relocation is a no-op there.
@@ -2125,7 +2159,20 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         reason: {
           type: 'string',
           description:
-            'revise 必填：修订原因（写进 .cybernetics/revisions-<新goalId>.jsonl 审计，并向用户解释为什么换目标）。',
+            'revise 必填：修订原因（写进 .cybernetics/revisions-<新goalId>.jsonl 审计，并向用户解释为什么换目标）。' +
+            '当本次修订引用了历史消息且未显式传 source 时，在 reason 中内嵌规范引用 dsh-session:<会话id>#seq=<起>[ -<止>]，插件会把 (sessionId, seq) 提炼为审计与目标板上的 source 锚点，goal 可反查到原始消息。',
+        },
+        source: {
+          type: 'object',
+          properties: {
+            sessionId: { type: 'string', description: '被引用会话的 id（dsh-session 提及里的 base64url token，或会话 id 本身）。' },
+            fromSeq: { type: 'number', description: '被引用的起始消息 seq（原始日志事件序号，包含）。' },
+            toSeq: { type: 'number', description: '被引用的结束消息 seq（包含）；缺省 = 仅引用 fromSeq 这一条。必须 ≥ fromSeq。' },
+          },
+          required: ['sessionId', 'fromSeq'],
+          description:
+            'revise 可选：结构化的来源消息锚点 { sessionId, fromSeq, toSeq? }，优先于 reason 中的内嵌引用。' +
+            '用户提供 seq 或点了某条消息时用这个参数显式传入；传入后 goal 板、list 输出与审计 JSONL 都会带 source，可反查。',
         },
         objective: {
           type: 'string',
@@ -2195,6 +2242,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       objective?: string
       abortPrevious?: boolean
       executor?: 'ephemeral' | 'persistent'
+      source?: { sessionId?: unknown; fromSeq?: unknown; toSeq?: unknown }
     }, exec: any) {
       requireFields(args as Record<string, unknown>, [])
       const goals = ctx.goals
@@ -2255,6 +2303,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
             ...(g.memberName ? { memberName: g.memberName } : {}),
             ...(g.parentGoalId ? { parentGoalId: g.parentGoalId } : {}),
             ...(g.supersededBy ? { supersededBy: g.supersededBy } : {}),
+            ...(g.source ? { source: g.source } : {}),
           })),
         }
       }
@@ -2520,8 +2569,13 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         started.result.then(async (settled: any) => {
           handle.settled = settled
           // Superseded goal (revise with abortPrevious: false): the successor
-          // carries the work from here — no collect notice, and release the run
-          // so a finished-but-replaced round cannot leak the handle.
+          // carries the work from here — no notice of any kind, and release
+          // the run so a finished-but-replaced round cannot leak the handle.
+          // A CANCELLED goal is different: action 'cancel' instructs the
+          // caller to collect afterwards (the correction-interrupt path), so
+          // the handle must stay and the fold must happen — only the decision
+          // path suppresses the pause notice for it (item ④, no notifications
+          // from a cancelled goal).
           if (target.supersededBy !== undefined) {
             if (running.get(target.goalId!) === handle) {
               running.delete(target.goalId!)
@@ -2529,9 +2583,68 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
             }
             return
           }
-          notifyRoundSettled(parent, target, round, readConfigField(config.noticePolicy, 'insert'))
+          const policy = readConfigField(config.noticePolicy, 'insert')
+          if (policy === 'decision') {
+            // v0.26.0 decision-graded notices (item ①): the background path
+            // folds the round itself; 'continue' chains the next round
+            // silently (no session-agent collect round trip, no notice) and
+            // only pause-class decisions send ONE pause notice. A cancelled
+            // goal folds silently (item ④): decision applied, no notice, no
+            // relaunch.
+            await foldAndContinueInBackground(handle, settled, target.status === 'cancelled')
+            return
+          }
+          notifyRoundSettled(parent, target, round, policy)
         }).catch(() => { /* result never rejects by contract; belt and braces */ })
         return { round }
+      }
+
+      /**
+       * v0.26.0 decision path (noticePolicy='decision', item ①): fold the
+       * settled background round right here instead of asking the session
+       * agent to collect. 'continue' → launch the next round silently (no
+       * notice, no session-agent round trip; the round-cap check in decide()
+       * is what terminates the chain); any pause-class decision → disarm the
+       * goal-round driver (item ④) and send ONE pause notice (items ①+②).
+       * Everything is best-effort: on fold failure fall back to the legacy
+       * notice so the session agent can still collect manually.
+       */
+      const foldAndContinueInBackground = async (handle: RunningRound, settled: { stopReason: string; value?: unknown; error?: unknown }, silent = false): Promise<void> => {
+        const loop = handle.loop
+        handle.folding = true
+        try {
+          const { result, decision } = await foldRound(handle.root, handle.round, settled, loop, handle.config)
+          // Concurrent collect / cancel / revise took ownership meanwhile:
+          // only the current handle owner folds and applies.
+          if (running.get(loop.goalId!) !== handle) return
+          loop.models = { round: handle.round, agents: result.agents ?? {} }
+          applyDecision(loop, handle.round, result, decision)
+          running.delete(loop.goalId!)
+          await disposeOnce(handle)
+          // Round settlement decision applied — republish (round / status / subgoal).
+          await publishBoard()
+          if (decision.action === 'continue') {
+            if (exec.signal?.aborted) return
+            if (loop.supersededBy !== undefined || loop.status === 'cancelled') return
+            if (concurrentCapError()) return
+            loop.status = 'running'
+            loop.paused = undefined
+            await launchBackground(loop)
+            return
+          }
+          // Pause-class decision (human-input / met / failed / round-cap /
+          // goal-questionable): stop the driver's automatic continuation
+          // (item ④ — the session agent merely TEXT-replying to a human-input
+          // pause must not let the driver fire another round). A cancelled
+          // goal folds silently (no notice, item ④); everything else sends
+          // the single graded notice (items ①+②).
+          try { goals.disarm(parent) } catch { /* driver disarming is best-effort */ }
+          await publishBoard()
+          if (!silent) notifyPauseDecision(parent, loop, handle.round, decision)
+        } catch {
+          try { goals.disarm(parent) } catch { /* best-effort */ }
+          notifyRoundSettled(parent, loop, handle.round, 'insert')
+        }
       }
 
       // --- revise (append-only goal model) ------------------------------------
@@ -2574,6 +2687,16 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
           aborted = '旧 goal 的在跑轮已中止'
         }
         const newGoalId = `cyb-${randomUUID().slice(0, 8)}`
+        // v0.27 (docs/message-reference-design.md): message-level origin anchor.
+        // Explicit `source` arg wins (the caller knows the exact seq, e.g. the
+        // user picked a message); otherwise fall back to the canonical
+        // `dsh-session:<id>#seq=<from>[-<to>]` convention embedded in `reason`.
+        // The resolved anchor lands in three places: the successor's board
+        // state (「目标」tab + `list`), the revisions-<goalId>.jsonl audit
+        // line, and this call's return value.
+        const resolved = normalizeRevisionSource(args.source) ?? extractRevisionSource(reason)
+        const at = Date.now()
+        const source = resolved !== undefined ? { ...resolved, capturedAt: resolved.capturedAt ?? at } : undefined
         const next = createGoal(previous, {
           goalId: newGoalId,
           ...(args.title ? { title: args.title } : {}),
@@ -2586,15 +2709,16 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         // A revision inherits the previous work order unless a corrected brief
         // is supplied; the round-1 task agent reads `next.brief` verbatim.
         if (args.brief ?? previous.brief) next.brief = args.brief ?? previous.brief
+        if (source) next.source = source
         board.set(newGoalId, next)
         supersedeGoal(previous, newGoalId)
         await publishBoard()
-        const at = Date.now()
         let revisionLog: string | undefined
         try {
           revisionLog = await writeRevisionLog(root, newGoalId, {
             from: previous.goalId!, to: newGoalId, reason, at,
             abort: effectiveAbort,
+            ...(source ? { source } : {}),
           })
         } catch {
           // Audit is observability: a read-only workspace must not break the
@@ -2615,6 +2739,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
           ...(aborted ? { aborted } : {}),
           abort: effectiveAbort,
           revision: { from: previous.goalId, to: newGoalId, reason, at },
+          ...(source ? { source } : {}),
           ...(revisionLog ? { revisionLog } : {}),
           ...briefWarning(next),
         }
@@ -2642,12 +2767,16 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       if (action === 'collect') {
         const h = running.get(loop.goalId!)
         if (!h) throw new Error(`cybernetics: goal "${loop.goalId}" has no background round to collect`)
-        if (!h.settled) return { goalId: loop.goalId, round: h.round, pending: true }
+        if (!h.settled || h.folding) return { goalId: loop.goalId, round: h.round, pending: true }
         const { result, decision } = await foldRound(h.root, h.round, h.settled, h.loop, h.config)
         // v0.21: mirror the latest round's per-role model audit onto the board
         // (round file already carries the full record).
         h.loop.models = { round: h.round, agents: result.agents ?? {} }
         applyDecision(h.loop, h.round, result, decision)
+        // v0.26.0 item ④: any pause-class decision stops the goal-round
+        // driver's automatic continuation — resuming requires the user's
+        // explicit resume (update_goal resume) or a new round.
+        if (decision.action !== 'continue') { try { goals.disarm(parent) } catch { /* best-effort */ } }
         running.delete(loop.goalId!)
         await disposeOnce(h)
         // Round settlement decision applied — republish (round / status / subgoal).
@@ -2685,6 +2814,9 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       // (round file already carries the full record).
       loop.models = { round: result.round ?? handle.round, agents: result.agents ?? {} }
       applyDecision(loop, result.round, result, decision)
+      // v0.26.0 item ④: pause-class decision → stop driver auto-continuation
+      // (same rule as the collect path above).
+      if (decision.action !== 'continue') { try { goals.disarm(parent) } catch { /* best-effort */ } }
       // Round settlement decision applied — republish (round / status / subgoal).
       await publishBoard()
       return { goalId: loop.goalId, round: result.round, decision, result, ...briefWarning(loop) }
@@ -2890,7 +3022,7 @@ function applyDecision(loop: LoopState, round: number, result: RoundResult, deci
  * continuation rounds. The `agent/inbox/inserted` relay (v0.13.0) is the
  * safety net for any notice that still lands in a running next-turn queue.
  */
-function notifyRoundSettled(parent: any, loop: LoopState, round: number, policy: 'insert' | 'queue' = 'insert'): void {
+function notifyRoundSettled(parent: any, loop: LoopState, round: number, policy: 'insert' | 'queue' | 'decision' = 'insert'): void {
   try {
     const message = {
       id: randomUUID(),
@@ -2915,6 +3047,9 @@ function notifyRoundSettled(parent: any, loop: LoopState, round: number, policy:
     // next-turn delivery for this deployment (the inbox relay honors the same
     // knob, so the two paths stay consistent).
     if (policy === 'insert' && parent?.status === 'running' && typeof parent.steer === 'function') {
+      // 'decision' never reaches this function from the settled handler (it
+      // takes foldAndContinueInBackground); if it somehow does, fall through
+      // to the native followup so no decision-path notice gets steered.
       parent.steer(message)
     } else {
       parent.followup(message)
@@ -2922,5 +3057,62 @@ function notifyRoundSettled(parent: any, loop: LoopState, round: number, policy:
   } catch {
     // The notice is a convenience; the session agent can still collect on its
     // next turn. Never let notification failure break the round lifecycle.
+  }
+}
+
+/**
+ * v0.26.0 pause-decision notice (items ①+②, noticePolicy='decision'): exactly
+ * ONE notice per pause-class decision, replacing the legacy per-round collect
+ * notice. The text carries the decision (reason + note) and — for pauses that
+ * need user attention (human-input / met / failed) — an instruction to render
+ * a structured dsh-ui wait card (panel: true, choices/buttons whose answer
+ * becomes the resume input). The instruction lives in the TEXT itself, so a
+ * host without dsh-ui degrades to plain text with zero plugin-side branching
+ * and no new dependency: the session agent renders the card only when the
+ * host surface supports it. The source carries kind
+ * 'cybernetics-round-notice' (GUI folding protocol, docs/protocol.md) so the
+ * Web client can group these new-style notices separately from the legacy
+ * kind 'cybernetics' collect notices.
+ */
+export function pauseNoticeText(loop: LoopState, round: number, decision: ControllerDecision): string {
+  if (decision.action !== 'pause') {
+    // 'continue' decisions are silent by design (item ①) — no notice text.
+    return ''
+  }
+  const reason = decision.reason
+  const note = decision.note
+  const cardNeeded = reason === 'human-input' || reason === 'met' || reason === 'failed'
+  const cardInstruction = cardNeeded
+    ? `\n\n若宿主支持 dsh-ui：请渲染一张结构化等待卡片（\`\`\`dsh-ui 围栏，"panel": true），围绕下面的决策说明给出选项（choices/按钮），用户点选结果作为恢复输入；不要在本回合自动续轮。宿主不支持 dsh-ui 时直接降级为纯文本：向用户转述下面的决策说明并等待用户指示。`
+    : `\n\n不要在本回合自动续轮；等待用户明确 resume（update_goal resume）或新的 round 指令后再继续。`
+  return (
+    `<cybernetics_round notice="cybernetics-round-notice">\n` +
+    `Goal: ${JSON.stringify(loop.goalId)} (${loop.title ?? ''})\n` +
+    `Round: ${round}\n` +
+    `Decision: pause (reason: ${reason})\n` +
+    (note ? `说明: ${note}\n` : '') +
+    cardInstruction +
+    `\n</cybernetics_round>`
+  )
+}
+
+/** Deliver the v0.26.0 pause-decision notice (same inbox mechanics as the legacy notice). */
+function notifyPauseDecision(parent: any, loop: LoopState, round: number, decision: ControllerDecision): void {
+  if (decision.action !== 'pause') return
+  try {
+    const message = {
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text: pauseNoticeText(loop, round, decision) }],
+      source: { kind: 'cybernetics-round-notice', notice: 'cybernetics-round-notice', goalId: loop.goalId, round, decision: { action: decision.action, reason: decision.reason } },
+    }
+    if (parent?.status === 'running' && typeof parent.steer === 'function') {
+      parent.steer(message)
+    } else {
+      parent.followup(message)
+    }
+  } catch {
+    // The notice is a convenience; never let notification failure break the
+    // round lifecycle.
   }
 }

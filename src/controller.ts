@@ -208,6 +208,16 @@ export interface LoopState {
   /** Set on a superseded goal: the id of the successor that replaced it. */
   supersededBy?: string
   /**
+   * v0.27 (docs/message-reference-design.md): message-level origin of this
+   * goal — the historical session message(s) the revise that created it
+   * derived from. Set only on goals born from a revision that carried a
+   * canonical `dsh-session:<id>#seq=<from>[-<to>]` reference (explicit
+   * `source` arg or the same convention embedded in `reason`); persisted on
+   * the board snapshot, shown on the「目标」tab and in `list` so any goal can
+   * be traced back to its citing message without reading the audit JSONL.
+   */
+  source?: GoalRevisionSource
+  /**
    * In-place revision log kept for wire compatibility (pre-append-only shape).
    * v0.6 append-only model: a revision creates a successor goal instead, so new
    * revisions are recorded as `parentGoalId`/`supersededBy` plus the
@@ -247,6 +257,74 @@ export interface GoalRevisionRecord {
    * outcome — see `decideAbort` for the decision tree.
    */
   abort?: { abort: boolean; mode: 'auto' | 'explicit'; basis: string }
+  /**
+   * v0.27 (docs/message-reference-design.md Phase 1): structured anchor of the
+   * historical session message this revision was derived from, when the
+   * `reason` embeds the canonical message-level reference
+   * `dsh-session:<base64url-id>#seq=<from>[-<to>]`. Absent when the revise
+   * cites no message. `sessionId` is the verbatim base64url token from the
+   * canonical URI (decode with base64url to recover the raw session id);
+   * seqs address the append-only raw event log, so they stay valid across
+   * compaction, resume and fork.
+   */
+  source?: GoalRevisionSource
+}
+
+/** Message-level session reference extracted from a revise `reason` (v0.27). */
+export interface GoalRevisionSource {
+  /** Verbatim base64url token from `dsh-session:<token>#seq=…` (not decoded). */
+  sessionId: string
+  /** First referenced raw-log event seq (inclusive). */
+  fromSeq: number
+  /** Last referenced seq (inclusive); absent = the single message `fromSeq`. */
+  toSeq?: number
+  /** Epoch ms when the anchor was extracted and recorded. Optional because a
+   * board-snapshot row restored without one keeps "time unknown" rather than a
+   * fabricated stamp; the revise handler always stamps fresh anchors. */
+  capturedAt?: number
+}
+
+/** Matches the canonical message-level reference inside free text (v0.27). */
+const SESSION_REF_RE = /dsh-session:([A-Za-z0-9_-]+)#seq=(\d+)(?:-(\d+))?/
+
+/**
+ * Extract the first canonical message-level session reference from a revise
+ * `reason` (docs/message-reference-design.md §4.2 Phase 0 convention promoted
+ * to a structured audit field in Phase 1). Pure: no I/O, no validation of
+ * whether the session or seq actually exists — capture-time validation is the
+ * session-reference service's job, not the audit writer's. Returns `undefined`
+ * when the text carries no reference. An inverted window (`to < from`) is a
+ * caller typo, not a reference: the whole match is rejected rather than
+ * silently degraded to one of its endpoints.
+ */
+export function extractRevisionSource(text: string): GoalRevisionSource | undefined {
+  const match = SESSION_REF_RE.exec(text)
+  if (!match) return undefined
+  const fromSeq = Number(match[2])
+  if (match[3] !== undefined && Number(match[3]) < fromSeq) return undefined
+  const toSeq = match[3] !== undefined ? Number(match[3]) : undefined
+  return { sessionId: match[1], fromSeq, ...(toSeq !== undefined ? { toSeq } : {}) }
+}
+
+/**
+ * Validate a caller-supplied message-level source anchor (the explicit revise
+ * `source` arg, or a `source` field restored from a board snapshot). Pure and
+ * total: anything malformed returns `undefined` instead of throwing, so a
+ * corrupt snapshot row degrades to "no origin" rather than breaking board
+ * rehydration. `toSeq < fromSeq` is rejected — same caller-typo rule as
+ * {@link extractRevisionSource}. `capturedAt` passes through when it is a
+ * finite number (board-snapshot round-trip fidelity) and stays absent
+ * otherwise — the revise handler stamps fresh time on new anchors.
+ */
+export function normalizeRevisionSource(raw: unknown): GoalRevisionSource | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const s = raw as Record<string, unknown>
+  if (typeof s.sessionId !== 'string' || s.sessionId.length === 0) return undefined
+  if (typeof s.fromSeq !== 'number' || !Number.isFinite(s.fromSeq) || s.fromSeq < 0) return undefined
+  const capturedAt = typeof s.capturedAt === 'number' && Number.isFinite(s.capturedAt) ? s.capturedAt : undefined
+  if (s.toSeq === undefined) return { sessionId: s.sessionId, fromSeq: s.fromSeq, ...(capturedAt !== undefined ? { capturedAt } : {}) }
+  if (typeof s.toSeq !== 'number' || !Number.isFinite(s.toSeq) || s.toSeq < s.fromSeq) return undefined
+  return { sessionId: s.sessionId, fromSeq: s.fromSeq, toSeq: s.toSeq, ...(capturedAt !== undefined ? { capturedAt } : {}) }
 }
 
 /**

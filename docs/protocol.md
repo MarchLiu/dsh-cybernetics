@@ -2,6 +2,52 @@
 
 目标-行动-测量-校准的迭代回路，构建在 DSH 的 `dsh-workflow` 控制回路与 `dsh-goal` 持久目标之上。
 
+## v0.26 设计：按决策分级通知（noticePolicy）与 GUI 折叠协议
+
+### 通知策略 noticePolicy（volatile，缺省 `insert` 保持向后兼容）
+
+- `insert`（旧版，v0.13 引入，**当前默认**）：每个后台轮结算都向 session agent 发一条
+  `<cybernetics_round>` 收集通知（running → steer 插入当前回合，idle → followup 唤醒），
+  session agent 逐轮 `collect`。GUI 会随轮数反复铺陈"继续执行目标/已完成/等待反馈"消息。
+- `decision`（v0.26 新增，**推荐**）：后台路径直接 `foldRound` + `applyDecision` 并自行续轮——
+  `continue` 决策**静默**启动下一轮，零通知、零 session-agent 往返（终止条件是 `decide()` 的
+  round-cap：同一子目标迭代满 `roundsPerSubgoal` 轮即 pause）；只有 pause 类决策
+  （human-input / met / failed / round-cap / goal-questionable）发**一条**通知。
+  迁移：设置面板把 `insert` 改为 `decision` 即切换，随时可改回 `insert` 恢复 v0.13 行为。
+- `queue`（v0.13）：恢复原生 next-turn 排队投递。
+
+### 等待卡片（decision 档，②）
+
+pause 决策 reason 为 human-input / met / failed 时，通知文本内嵌渲染指令：要求 session agent
+渲染一张结构化 dsh-ui 等待卡片（```dsh-ui 围栏，`"panel": true`，choices/按钮，用户点选结果作为
+resume 输入），并在本回合**不自动续轮**。指令就在文本里：宿主不支持 dsh-ui 时由 session agent
+自然降级为纯文本转述——插件侧零分支、零新依赖。round-cap / goal-questionable 保持纯文本。
+
+### GUI 折叠协议（③，Web 侧待实现）
+
+每条插件合成的轮通知都携带稳定 `source` 元数据：
+
+| 字段 | 旧通知（insert/queue） | 新通知（decision 档） |
+| --- | --- | --- |
+| `source.kind` | `cybernetics` | `cybernetics-round-notice` |
+| `source.goalId` / `source.round` | 有 | 有 |
+| `source.notice` | 无 | `cybernetics-round-notice` |
+| `source.decision` | 无 | `{ action, reason }` |
+
+Web 客户端折叠约定：把同一会话中**连续**的 `source.kind === 'cybernetics'`（旧）或
+`source.kind === 'cybernetics-round-notice'`（新）消息渲染为一条可展开的分组条
+「目标轮次推进 ×N，最新：<首行摘要>」，展开可见逐条原文。**注意：本仓库是插件侧，GUI 折叠的
+实现位置在 DSH Web 会话渲染层**（对 `source.kind` 的消息列表做分组），不在本仓库内。
+
+### 司机停机（④）
+
+任何 pause 决策（collect 路径、阻塞 round 路径、decision 档后台路径）都会调用
+`ctx.goals.disarm(parent)` 撤销 dsh-goal-round-driver 的自动续跑授权——session agent 收到
+human-input 暂停后仅文本回复、未真正暂停时，driver 也不会再自动开轮；恢复需用户显式
+resume（update_goal resume）或新的 round 指令。superseded goal 的轮结算不发
+任何通知并释放句柄；cancelled goal（`cancel` 后的轮结算）在 decision 档下**静默折叠**——决策落盘、
+零通知、不续轮，句柄保留以维持 cancel → collect 的修正中断路径。
+
 ## v0.7 已实现：全量 goal 模式（allGoalsMode）
 
 配置项 `allGoalsMode`（默认 **false**——关闭时注入的提示段、revise 行为与 v0.6 完全一致）。

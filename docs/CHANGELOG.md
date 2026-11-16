@@ -4,6 +4,30 @@
 > 当下的功能与使用方式以 [README.md](../README.md) 为准；协议细节见 [protocol.md](protocol.md)。
 > 约定：`src/` 改动需宿主重载生效；`lib/client.js` 改动需重启宿主（客户端模块图在宿主启动时构建）并刷新浏览器；`workflows/round.js` 改动热生效。
 
+## v0.27.0（2026-11-14）：revise 审计的 `source` 消息引用锚点（message-reference Phase 1 全量，仅插件侧）
+
+**目标**：让 goal 修订可结构化反查到"它源自会话日志的哪条消息"（设计稿 [message-reference-design.md](message-reference-design.md)；上游不动，插件范围内可做的全做）。
+
+- **`GoalRevisionSource` + `extractRevisionSource`（`src/controller.ts`）**：新导出。`extractRevisionSource(text)` 是纯函数，从 revise 的 `reason` 自由文本中提取第一个规范消息级引用 `dsh-session:<base64url-id>#seq=<from>[-<to>]`（`to < from` 整体拒绝；不校验存在性——那是 session-reference 捕获时点的职责）。
+- **`normalizeRevisionSource`（`src/controller.ts`）**：显式 `source` 参数 / 快照恢复行的全量校验器，任何畸形输入返回 undefined（快照损坏行降级为"无来源"，不破坏板面重建）；合法 `capturedAt` 透传（快照往返保真）。
+- **revise 新增 `source` 参数（`src/index.ts`）**：`{ sessionId, fromSeq, toSeq? }` 显式传锚点，**优先于** reason 内嵌引用。锚点落三处：successor goal 的板面状态（「目标」tab + `list` 输出）、`revisions-<goalId>.jsonl` 审计行、revise 返回值。
+- **goal 板持久化 `source`（`src/index.ts` restoreLoop / `src/projection.ts` GoalView）**：锚点随 board snapshot 跨宿主重启往返（`capturedAt` 保真），GUI「目标」tab 与 `list` 都能看到 goal 的来源消息。
+- **system prompt（ALL-GOALS 模式 RULE 5）**：教 session agent 完整引用流程——graft 检索/用户给 seq → 与用户确认锚点 → 提炼进新 goal brief → 显式传 `source`（或 reason 内嵌规范 URI 兜底）→ 反查 grep 审计 JSONL。
+- **seq 语义**：锚定 append-only 原始日志事件，compact / resume / fork 后依然有效；`sessionId` 存 verbatim token 不解码；`capturedAt` 可选（恢复行缺时间戳保持"未知"而非伪造）。
+- **测试**：`test/v28-message-source.mjs` 扩至 7 节（normalize 10 例、extract 7 例、含引用端到端、无引用零 source 键、grep 反查、显式参数优先 + 板面/快照/投影三落点、重启往返保真）；全量离线回归通过；`tsc --noEmit` 无新增错误（TS5097 基线除外）。
+- **版本**：`package.json` 0.26.0 → 0.27.0。
+
+## v0.26.0（2026-11-14）：按决策分级通知（noticePolicy 'decision'）+ 等待卡片 + 司机停机修复
+
+**目标**：消除 GUI 中 cybernetics 目标循环重复铺陈"继续执行目标/已完成/等待反馈"消息的问题（用户批准的 4 项改进）。
+
+- **① 按决策分级通知（`src/index.ts`）**：新增 `noticePolicy` 取值 `'decision'`（volatile，**缺省仍为 'insert' 保持向后兼容**）。decision 档下后台轮结算由插件直接 `foldRound` + `applyDecision`：continue 决策静默自动续轮（零通知、零 session-agent collect 往返，round-cap 即终止），仅 pause 类决策发一条通知；insert/queue 档行为与 v0.13 完全一致。收件箱 relay 同步扩展：decision 档重定位 kind `cybernetics-round-notice`，insert 档仍只认旧 kind `cybernetics`。
+- **② 等待卡片**：human-input / met / failed 暂停的通知文本内嵌 dsh-ui 渲染指令（panel:true、choices，点选作为 resume 输入），宿主不支持时由 session agent 降级纯文本——插件侧只改文案模板，零新依赖。`pauseNoticeText` 导出供测试与宿主复用；continue 决策返回空串（静默）。
+- **③ GUI 折叠协议（docs/protocol.md）**：新通知 `source.kind='cybernetics-round-notice'` + `source.notice` + `source.decision={action,reason}`，与旧 kind `cybernetics` 区分；折叠实现归属 DSH Web 会话渲染层（不在本仓库），协议约定已写入 protocol.md「v0.26 设计」节。
+- **④ 司机死循环修复**：所有 pause 决策路径（collect / 阻塞 round / decision 后台）统一调用 `ctx.goals.disarm(parent)` 撤销 goal-round-driver 自动续跑授权——session agent 仅文本回复未真正暂停时 driver 也不再开轮，恢复需显式 resume 或新 round；cancelled goal 的轮结算改为静默折叠（decision 档：决策落盘、零通知、不续轮，句柄保留——cancel 后的 collect 修正路径不受影响，v03 §7 回归覆盖）；RunningRound 新增 `folding` 标记防 collect 与后台折叠双折叠。
+- **测试**：新增 `test/v27-decision-notice-policy.mjs`（6 节：insert 兼容、decision+continue 静默续轮、human-input 单通知+disarm、cancelled 零通知、pauseNoticeText 分级、decision 档 relay）；全量离线测试通过（relay-host-probe 失败为宿主 approval 服务环境问题，基线相同）；`tsc --noEmit` 无新增错误（基线 12 条 TS5097 .ts 扩展名报错保持不变）。
+- **版本**：`package.json` 0.25.8 → 0.26.0。不打 tag、不发布 npm、不建 Release。
+
 ## v0.25.8（2026-11-13）：移除机构定制方案后的注释与文档整理 + 版本号（无功能变化）
 
 **性质**：v0.25.7 已完成功能移除本身（注册表条目、客户端下拉、测试夹具）；本版是其**后续整理**——零功能变化，只让代码注释与文档准确描述现状与未来方向。历史迁移说明保留在下方 v0.25.7 条目中归档。
