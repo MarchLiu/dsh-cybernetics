@@ -42,7 +42,7 @@ flowchart TB
 
 开启后注入「ALL-GOALS MODE ACTIVE」路由协议：**任何用户请求一律先建 goal 再执行**，session agent 禁止用读工具就地完成任务——哪怕单文件查询或一次计算也走回路。简单只读请求 → `quick` 单轮；复杂分析/写任务 → `full` 多轮渐进（`start` 异步启动 + 逐轮 `collect` 收敛）。关闭模式时提示段与 revise 行为与 v0.6 完全一致。
 
-### 硬门（`hardGate`，默认 true——安装即激活；v0.8.10 起设置卡片可开关）
+### 硬门（`hardGate`，默认 false——v0.8.11 起改为显式开启（opt-in）；v0.8.10 起设置卡片可开关）
 
 **热切换（v0.8.10）**：`hardGate` 已是 **volatile** 字段——插件页设置卡片上有实时开关。保存即把新值提交进运行实例，插件随即卸载或重装门禁监听（装配摘工具 + 分发拒绝 + 审批透传），**即时生效，无需重启、无需插件重载**。从关到开的热启按当前 `gateMode` 解析结果接线（显式配置优先，否则结构性 allowlist）。其余门字段（`gateMode`/`gatedTools`/`gateAllowlist`/`gateAllowlistExtra`/`gateApprovalRelay`）仍是非 volatile 配置文档字段，请在 profile 配置文档中维护（保存触发插件重载）。部署注意：本构建首次上线时运行中宿主仍是旧代码——重启宿主一次加载新代码，此后开关即热生效（`lib/client.js` 只需刷新浏览器）。
 
@@ -94,6 +94,16 @@ goal 一经存在不再原地修改。`revise` 是唯一的改目标动词（必
 - **子智能体会话的「目标」（v0.18）**：workflow 的 task/verify/triage 子会话与 Agent Teams teammate 自身没有 goal 板，页签改为显示**整个 session 的目标页**——沿父链找到最近一个有非空 `cyberneticsGoals` 板的祖先会话（通常就是主会话）并渲染其卡片。父链来自实时的会话列表（`ctx.sessions.list`）：优先 `byId[id].parentId`，缺失时回退该会话所属 catalog 的 `subagentCatalog` 条目，带 visited 防环与 16 跳上限。该模式下还会标出「自己的目标项」——`agents` 包含本会话 id 的 goal（孙代则取最近的命中祖先）：左侧 accent 边框 +「当前」小徽标；首次打开时把它滚动到视野中央（`scrollIntoView({ block: 'center' })`，去重标记落在滚动容器上，板子实时更新不会反复滚动；根会话自板永不自动滚）。「关联智能体」chips 在祖先板下以**板会话**作为 `parentSessionId`（child 的真实父会话）并从该会话的 catalog 读活性，因此随时可跳转到该板会话的其它 agents。自板非空的会话渲染与旧版完全一致（无提示行、无滚动），老宿主没有会话列表存储时保持 v0.18 之前的空态回退。仅客户端改动：宿主重启 + 刷新浏览器后生效。
 - **「对话」主页入口（v0.18.1 引入，v0.18.3 起为回主页语义）**：「目标」「控制」两个页签内容的第一行都有一个页签样式的「对话」按钮。「回到主页」式导航：无论在哪个 agent 的「目标 / 控制」页签，点击都回到**主 agent（根会话）**的对话视图——而不是 v0.18.2 那样切到**当前子 agent** 自己的 chat。在根会话上一步直达（`openView('chat', 'cybernetics-home')`）；在子 agent 上是两段式 SPA 跳转，全部走宿主公开 seam：`uiWorkspace.openSession(rootId)` 选中根会话（target = `SessionId | SubagentAddress`），同时向根会话投一条一次性、约 4 s 有效的 home 请求；根会话自己的「目标 / 控制」视图挂载时消费该请求（读即删）并调用它自己的 `openView('chat', …)`。不刷新页面、不改 URL、不重开会话、不新增服务端 API，也不写 `dsh.conversation.*` 存储。宿主不给视图组件递 `openView` owner prop 时入口不渲染；没有 `uiWorkspace` 时点击降级为当前会话的视图切换。已知限制：若根会话当下显示的是别的视图（chat 本身或第三方页签），我们的消费点不会挂载、请求 4 s 后过期——你仍会被切到根会话，只是视图停在根原本的状态。仅客户端改动：宿主重启 + 刷新浏览器后生效。
 - **「控制 / Control」**：递归展示本会话全部 agent（主控 + subagent catalog）的运行状态与各自 goal 视图，顶部汇总运行中数量，并列出每个 goal 的执行者行（状态 + 标题 + executor 临时/持久 + 持久 teammate 名称 + 轮次），与「目标」页签同一数据源。
+
+### 侧边栏页面（v0.30.0，可选依赖 `dsh-better-sidebar`）
+
+当 `dsh-better-sidebar` 已安装并启用时，插件把同样的两个视图发布为**侧边栏页面**——「目标」与「控制」——经该插件公开的第三方注册契约（`ctx.betterSidebar.registerTab`）注册，因此 `+` 菜单与右侧边栏的原生页签条都能按会话打开它们。两个页面渲染的是与会话页签**完全同一份** `GoalView` / `ControlView` 组件（一套实现、两个宿主，没有复制 UI），所以 goal 卡片、当前 subgoal、depth/executor 小标签、逐目标「关联智能体」chips 在侧边栏里照旧可用。
+
+- **新目标自动打开**：客户端**从未见过**的 `goalId`（阻塞轮、后台 `start`、`revise` 派生后继）会为该 goal **所属会话**打开「目标」页。播种按会话进行，且发生在该会话板子**首次被观察到**时——因此页面刷新、客户端插件 HMR 重载、宿主重启后的板子重放都不会把旧 goal 当成新 goal 再开一次；已知 goalId 的字段更新永不触发。控制页可跟随同一触发点（默认关闭，避免两页抢同一列）。
+- **不抢焦点**：视口窄（< 768 px）或右侧栏当前展开在**非本插件的**页面上时，新页面以**后台语义**放置（`reveal: false`），改为点亮侧边栏未读红点，而不是把正在阅读的页面顶掉；其余情况聚焦打开（新 goal 本来就是用户要看的）。探测复用宿主公开的右栏控制器（`ctx.get('sidebarRight')`），宿主没有该服务时直接聚焦打开。红点要求本插件的页面此前挂载过一次（公开 store 面只标记**当前会话**），对「不在屏幕上的会话」的后台打开**刻意不加红点**，而不是标错会话。
+- **设置卡片开关**：`sidebarAutoOpenGoal`（默认开）与 `sidebarAutoOpenControl`（默认关），均为 volatile——面板保存后对下一个 goal 立即生效。关闭只是不自动打开，`+` 菜单仍可手动打开；better-sidebar 自己的逐 tab 启用开关同样被尊重。
+- **控制页是跳转面（v0.30.0）**：每个 goal 行都带当前 subgoal 与「关联智能体」chips（task / verify / triage），点击即经 `uiWorkspace.openSession` 一跳进入该 agent 的执行会话（与会话页签同一 seam；没有 workspace 服务时 chips 呈禁用态而非报错）。
+- **降级**：未安装 / 已禁用 / 旧版 `dsh-better-sidebar` → 集成完全静默（不注册、不看板、不报错），且不影响两个会话页签——该服务声明在独立的**子 fiber**（`ctx.inject(['betterSidebar'], …)`）上，绝不写进模块自身的 inject 列表（那会把整个客户端模块挂起）。仅客户端改动：宿主重启 + 刷新浏览器后生效；只有在 profile 里跑着 `pnpm run dev:web` 时客户端插件 HMR 才会自动重载。
 
 ### 控制模式可视化指示（v0.10.0）
 
@@ -247,6 +257,7 @@ session agent 在会话内通过 `cybernetics` 工具（`toolName` 可配置）�
 | `start` | 新任务：`{action:'start', title, brief}` 建 goal 并（默认后台）启动第 1 轮 |
 | `round` | 阻塞式驱动一轮（对既有 goal 或新建 goal） |
 | `collect` | 折叠已完成的后台轮，得到 controller 决策（continue/pause） |
+| `wait` | 把 goal 停在人类动作上：记录原因 + 用户具体要做什么，并**暂停宿主 goal**（durable phase），让 `dsh-goal-round-driver` 停止自动续轮——只留一张可恢复的卡片，而不是无穷的「仍在等待」空转 |
 | `revise` | 修订目标：创建新 goal（append-only），`reason` 必填，可选 objective/title/depth/executor/abortPrevious |
 | `cancel` | 中止在跑的轮（不改目标；只中止不改目标时用） |
 | `list` | 查看本会话 goal 板全部 goal 的状态、轮次与运行句柄 |

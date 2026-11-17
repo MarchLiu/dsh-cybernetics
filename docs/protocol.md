@@ -2,6 +2,42 @@
 
 目标-行动-测量-校准的迭代回路，构建在 DSH 的 `dsh-workflow` 控制回路与 `dsh-goal` 持久目标之上。
 
+## v0.29 设计：把 goal 停在人类动作上（wait）与空转看门狗
+
+### 现场故障（2026-11-17）
+
+一个宿主 goal 的工作已完成、只等用户「重启 DSH + 硬刷新浏览器」验收：agent 每轮只回
+「仍在等待你的重启 + 硬刷新验证；保持静默」，既不调用工具也不改 goal 状态。dsh-goal-round-driver
+看到 goal 仍是 `active` 且 armed，就每 2–6 秒再开一轮——实测同一会话连续 **120 轮**同样的
+一句话；事后只能靠翻 goal 板才知道当初等的是什么。根因不是 v0.26 的 ④（disarm）失效，而是
+`ctx.goals.disarm()` **只撤销进程内续跑授权、不改 durable phase**：只要 phase 还是 `active`，
+下一次 idle 就重新 arm/续轮；而 agent 纯文本回复时根本没有任何 pause 路径被触发。
+
+### 两个刹车
+
+1. **`wait` 动作（agent 主动）**：`cybernetics { action:'wait', goalId, reason?, note }`
+   - 板上 `status='paused'`、`paused={reason, note}`（`note` = 用户具体要做什么），落盘快照；
+   - `ctx.goals.pause(agent, ref)` 把宿主 goal 的 durable phase 翻成 `paused`（顺带 disarm）；
+   - 返回 `{ waiting, hostGoalPaused, resume }`，`resume` 写明恢复方式；
+   - 与 pause 类决策同一语义：`met` 也走暂停（等用户确认完成）。
+   指引（隐式段 + ALL-GOALS 的 RULE 6）要求：只要需要用户动作（重启/刷新/决定/提供信息/
+   确认完成），就用 `wait` 收尾，禁止用「保持静默」的纯文本回复继续轮转。
+2. **空转看门狗（插件兜底）**：`agent/inbox/inserted` 上观察 driver 的 goal 轮。
+   - goal 已在板上 parked（met / cancelled / superseded / `paused` 且带 reason）→ 该轮是陈旧
+     唤醒，立即 `pause`（并 `disarm`）后再投一条 `<cybernetics_stall>` 通知；
+   - 连续 `GOAL_STALL_LIMIT = 2` 个 goal 轮没有任何 cybernetics 活动 → 判定空转，同样暂停 +
+     一条通知。`cybernetics` 工具任何一次调用、任何用户输入、以及"有轮在飞"（`activeRounds`）
+     都会清零计数——后台轮运行期间的唤醒是正常推进，不误杀。
+
+### 可追溯性
+
+- `<cybernetics_stall>` 通知携带 `source.kind = 'cybernetics-stall'`，正文含 B 目标标题 +
+  目标原文摘要 + 连续轮数 + 恢复命令；
+- pause 通知（v0.26 的 `<cybernetics_round notice="cybernetics-round-notice">`）新增
+  `目标原文:` 与 `恢复方式:` 两行；
+- `cyberneticsGoals` 投影新增 `pausedReason` / `pausedNote`，「目标」tab 在「当前子目标」下方
+  渲染一行「等待中：<note>」——错过几小时后打开目标页也能立刻知道在等什么。
+
 ## v0.26 设计：按决策分级通知（noticePolicy）与 GUI 折叠协议
 
 ### 通知策略 noticePolicy（volatile，缺省 `insert` 保持向后兼容）

@@ -44,8 +44,9 @@ import type { CustomPreset, PresetRecommendationRecord, SettingsOp } from './mod
 import { linkRunToGoal, noteWorkflowAgent, setBoardSource, unlinkRun } from './agents.ts'
 import { cyberneticsGoalsProjection, goalsFromBoard, publishGoals, setPublishDebugRoot, appendModeRecord } from './projection.ts'
 import {
-  clearSessionRolesOverride, formatSessionRolesOverride, getSessionRolesOverride, mergeSessionRolesOverride,
-  peekSessionAutoPending, sessionRolesKeyOf, setSessionAutoPending, setSessionRolesOverride, takeSessionAutoPending,
+  ROLES_EVENT_TYPE, clearSessionRolesOverride, cyberneticsSessionPlanProjection, formatSessionRolesOverride,
+  getSessionRolesOverride, mergeSessionRolesOverride, peekSessionAutoPending, sessionRolesKeyOf,
+  setSessionAutoPending, setSessionRolesOverride, takeSessionAutoPending,
 } from './sessionRoles.ts'
 import {
   MODE_EVENT_TYPE, MODE_LEGACY_EVENT_TYPE, cyberneticsModeProjection, effectiveEnabled, modeOverrideOf, planWanted,
@@ -359,13 +360,31 @@ export const Config = z.object({
    */
   maxConcurrentRounds: z.number().default(0).volatile().description('全局并行轮数上限（缺省 0 = 不限）：在跑轮数达到上限时拒绝启动新一轮，防止并行风暴。保存后即时生效，无需重载。'),
   /**
-   * Hard control gate (default true). Volatile (v0.8.10): the settings
+   * Hard control gate (default false since v0.8.11: opt-in). Volatile (v0.8.10): the settings
    * card exposes a live toggle; on loader/volatile-update apply() disposes or
    * (re)installs the gate wiring (assemble waterfall + tools/pre-execute deny
    * + approval relay) without a plugin remount, mirroring the
    * registerGuidanceSection re-derive pattern.
    */
-  hardGate: z.boolean().default(true).volatile().description('硬控制门（默认开启）：装配期从顶层 session agent 摘除执行工具，所有改动必须经 cybernetics goal + task agent。设置卡片可开关，保存后即时生效（热装卸门禁监听），无需重启宿主。'),
+  hardGate: z.boolean().default(false).volatile().description('硬控制门（默认关闭，需显式开启）：开启后装配期从顶层 session agent 摘除执行工具，所有改动必须经 cybernetics goal + task agent。设置卡片可开关，保存后即时生效（热装卸门禁监听），无需重启宿主。'),
+  /**
+   * v0.30.0 sidebar auto-open toggles. Client-only behavior flags: they are
+   * read LIVE by the browser half (`lib/client.js` sidebar watcher) from the
+   * ConfigForm snapshot, so `.volatile()` is what makes a panel edit reach the
+   * running client without a plugin reload. The host itself never reads them —
+   * no server-side logic depends on these fields.
+   *
+   *   sidebarAutoOpenGoal    (default true)  — a new goal opens the sidebar
+   *                                            「目标 / Goal」page.
+   *   sidebarAutoOpenControl (default false) — the same trigger ALSO opens the
+   *                                            「控制 / Control」page. Off by
+   *                                            default so the two pages never
+   *                                            race for the sidebar column.
+   *
+   * Both keep the manual "+" menu entry regardless of these values.
+   */
+  sidebarAutoOpenGoal: z.boolean().default(true).volatile().description('新目标时侧边栏打开「目标」页（v0.30.0，缺省开）：会话出现新 goal 时，自动在侧边栏创建/聚焦「目标」页（内容与「目标」页签一致）。用户正在看侧边栏其它页时按后台语义建页（不抢焦点 + 未读红点）；窄屏不强制展开。关闭后仍可从侧边栏「+」菜单手动打开。需安装并启用 dsh-better-sidebar。'),
+  sidebarAutoOpenControl: z.boolean().default(false).volatile().description('新目标时侧边栏同时打开「控制」页（v0.30.0，缺省关）：与上一项同一触发点，但打开的是「控制」页（各 agent 目标与运行状态 + 逐目标 agent 跳转）。默认关闭，避免两个页同时建页抢屏；开启后沿用同一套不抢焦点语义。'),
   /** Tool names hidden in denylist mode (default DEFAULT_GATED_TOOLS). */
   gatedTools: z.array(z.string()).description('denylist 模式下隐藏的工具名（缺省内置 DEFAULT_GATED_TOOLS）。'),
   /**
@@ -497,7 +516,7 @@ export interface BoardFile {
 
 const BOARD_STATUSES: ReadonlySet<string> = new Set(['running', 'paused', 'met', 'cancelled', 'superseded'])
 const PAUSE_REASONS: ReadonlySet<string> = new Set([
-  'goal-questionable', 'human-input', 'round-cap', 'failed', 'no-goal',
+  'goal-questionable', 'human-input', 'round-cap', 'failed', 'no-goal', 'met',
 ])
 const UNSAFE_FILENAME = /[^a-zA-Z0-9._-]/g
 
@@ -697,6 +716,13 @@ yourself — you manage goals and the task agents that execute them. Classify ea
   round with the returned subgoal. On 'pause': 'met' = report and wait for user confirmation;
   'goal-questionable' = re-examine the goal through dialogue; 'human-input' = surface the question;
   'round-cap'/'failed' = report status. Never mark a goal complete yourself; completion is the user's act.
+- WAITING FOR THE HUMAN: as soon as progress needs a human act — restarting the host, hard-refreshing the
+  browser, a decision, a credential, a piece of information, confirmation of a finished round — call
+  cybernetics action 'wait' with the goalId, a reason, and a one-line note naming the EXACT action the user
+  must take. A text-only "still waiting; staying silent" reply does NOT stop the goal-round driver: the
+  host goal stays active and keeps waking you turn after turn (observed field failure: ~120 identical
+  waiting turns). 'wait' pauses the host goal (one resumable card instead of a loop) and keeps the reason
+  on the goal board, so the goal stays identifiable long after it was parked.
 Use action 'list' to see every goal on this session's board with its status, round and subgoal.`
 
 /**
@@ -741,7 +767,12 @@ ALL-GOALS MODE ACTIVE (routing protocol — no exceptions, no in-place analysis)
   conversation history), then pass the anchor explicitly via the 'source' arg { sessionId, fromSeq,
   toSeq? } — or embed the canonical dsh-session:<id>#seq=<from>[-<to>] text in 'reason' as a fallback.
   The anchor is stored on the goal board (visible in 'list' and on the「目标」tab) and in the revision
-  audit JSONL; reverse lookup = grep the .cybernetics/revisions-*.jsonl files for the sessionId/seq.`
+  audit JSONL; reverse lookup = grep the .cybernetics/revisions-*.jsonl files for the sessionId/seq.
+- RULE 6 — NEVER SIT IN A WAITING LOOP: whenever a goal needs a human act (restart, hard refresh, a
+  decision, information, confirmation), close the turn with cybernetics action 'wait' (goalId + reason +
+  note). Do not answer consecutive driver rounds with "still waiting; staying silent" — that reply is
+  exactly what leaves the goal active and produces an unbounded run of identical turns. 'wait' pauses the
+  host goal; resume only after the user's answer (new round / update_goal resume / action 'revise').`
 
 /**
  * v0.11.0 plan precedence (docs/plan-precedence.md §4.3, design finalized
@@ -858,9 +889,9 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
   // reference whose value the settings card commits in place — read it at use
   // time instead of capturing it once (same pattern as allGoalsMode below).
   // Fallback false keeps the plain-object contract unchanged: a config that
-  // simply omits hardGate installs no gate, exactly as before; the schema's
-  // default(true) reaches the runtime through the live reference the volatile
-  // resolution provides.
+  // simply omits hardGate installs no gate; the schema's default(false)
+  // (v0.8.11: opt-in) reaches the runtime through the live reference the
+  // volatile resolution provides.
   const hardGate = (): boolean => readConfigField(config.hardGate, false) === true
   // v0.8.6 default-safe gate semantics: a user who turns hardGate on but says
   // nothing about gateMode gets the structural allowlist, not the leaky
@@ -896,6 +927,12 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
     // separate key; replayed eagerly, so modeOverrideOf reads are synchronous).
     const modeDisposer = projections.register(cyberneticsModeProjection())
     if (typeof modeDisposer === 'function') disposers.push(modeDisposer)
+    // v0.28.0: the per-session preset-plan (`use <id>`) projection — same
+    // registry, separate key. Replay restores the override into the DISPLAY
+    // face the browser half reads (`cyberneticsSessionPlan`); the dispatch
+    // read point keeps using the in-memory sessionRoles store.
+    const planDisposer = projections.register(cyberneticsSessionPlanProjection())
+    if (typeof planDisposer === 'function') disposers.push(planDisposer)
   }
 
   // v0.14 goal-agent tracking: listen to the host engine's lifecycle events
@@ -1796,6 +1833,88 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
 
 
 
+  // --- v0.29.0 goal-round stall watchdog -----------------------------------
+  // Field report (11-17): a host goal whose work was finished but whose user
+  // verification ("restart DSH + hard-refresh the browser") was still pending
+  // stayed phase 'active'; dsh-goal-round-driver then re-issued `<goal_round>`
+  // every few seconds and the session agent answered the same one-liner ~120
+  // times ("仍在等待你的重启 + 硬刷新验证；保持静默"). Two independent brakes:
+  //
+  //   1. STALE CYCLE — the goal is already parked on the cybernetics board
+  //      (met / cancelled / superseded / paused WITH a reason): the incoming
+  //      round is a driver wake-up for a goal that must not advance, so it is
+  //      stopped before it runs.
+  //   2. STALL — `GOAL_STALL_LIMIT` consecutive driver rounds produced no
+  //      cybernetics activity at all (the streak resets on any cybernetics
+  //      call, any human input, and while a round is in flight). A goal that
+  //      needs a human is supposed to say so with action 'wait'; when it
+  //      doesn't, the plugin parks the goal instead of spinning.
+  //
+  // Both brakes PAUSE the host goal (durable phase) — disarm alone leaves the
+  // goal 'active', which is exactly what kept the loop alive — and post ONE
+  // notice that names the goal and quotes its objective, so the reason stays
+  // traceable after the fact.
+  const GOAL_STALL_LIMIT = 2
+  const stallStreaks = new WeakMap<object, { goalId: string; count: number }>()
+  const stopStalledGoal = (agent: any, goalId: string, view: any, rounds: number): void => {
+    const hostPaused = pauseHostGoal(agent, ctx.goals, goalId, { force: true })
+    if (!hostPaused) {
+      try { ctx.goals?.disarm?.(agent) } catch { /* best-effort */ }
+    }
+    try {
+      agent.followup({
+        id: randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text: stallNoticeText(goalId, view?.title, String(view?.objective ?? ''), rounds) }],
+        source: { kind: 'cybernetics-stall', goalId, rounds },
+      })
+    } catch {
+      // The notice is observability; the pause above is the actual brake.
+    }
+  }
+  /**
+   * The admission seam (`agent/inbox/inserted`) is shared with the input-policy
+   * relay below: one listener handles both, because tests and hosts select the
+   * relay by event name and a second listener would shadow it. This observer
+   * is side-effect free for every message that is not a goal round.
+   */
+  const observeGoalRound = (agent: any, message: any): void => {
+    if (message?.id === undefined || agent?.session === undefined) return
+    // Delegated children are governed by their own preset, not this board.
+    if (agent?.session?.header?.parentSession !== undefined) return
+    const sourceKind = message?.source?.kind
+    // Human input means the parked goal got the action it was waiting for.
+    if (sourceKind === 'user') { stallStreaks.delete(agent); return }
+    if (sourceKind !== 'goal') return
+    if (!enabledFor(agent.session)) return
+    const goals = ctx.goals
+    if (!goals || typeof goals.get !== 'function') return
+    let view: any
+    try { view = goals.get(agent) } catch { return }
+    if (!view || view.phase !== 'active') return
+    const goalId = typeof message?.source?.goalId === 'string' ? message.source.goalId : view.id
+    if (goalId !== view.id) return
+    // A round in flight is progress: never mistake the "background round still
+    // running" wake-up for a stall.
+    if (activeRounds.has(goalId)) { stallStreaks.delete(agent); return }
+    const entry = boards.get(agent.session)?.get(goalId)
+    const parked = entry !== undefined && (
+      entry.status === 'met' ||
+      entry.status === 'cancelled' ||
+      entry.status === 'superseded' ||
+      (entry.status === 'paused' && entry.paused !== undefined)
+    )
+    if (parked) { stallStreaks.delete(agent); stopStalledGoal(agent, goalId, view, 0); return }
+    const previous = stallStreaks.get(agent)
+    const count = previous !== undefined && previous.goalId === goalId ? previous.count + 1 : 1
+    if (count >= GOAL_STALL_LIMIT) {
+      stallStreaks.delete(agent)
+      stopStalledGoal(agent, goalId, view, count)
+      return
+    }
+    stallStreaks.set(agent, { goalId, count })
+  }
+
   // --- v0.9.0 input-policy relay (outer-loop control insertion) -------------
   // DSH native behavior (researched in @deepseek-ai/dsh-api-session-controller
   // lib/index.js prompt()/updateQueue): the BROWSER decides the delivery mode
@@ -1815,6 +1934,10 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
     const agent = payload?.agent
     const message = payload?.message
     if (agent?.inbox === undefined || message?.id === undefined) return
+    // v0.29.0: the same admission seam drives the goal-round stall watchdog —
+    // a driver wake-up for an already-parked or chronically unproductive goal
+    // is stopped here, before its turn runs.
+    observeGoalRound(agent, message)
     // Delegated children (workflow subagents, team members) are out of scope:
     // cybernetics governs the top-level session conversation only.
     if (agent?.session?.header?.parentSession !== undefined) return
@@ -1853,6 +1976,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
     }
   })
   if (typeof inputDisposer === 'function') disposers.push(inputDisposer)
+
 
   // --- v0.9.0 /cybernetics command (per-session on/off/status) --------------
   // Same registration shape as dsh-plan-mode's /plan (ctx.inject(['commands'])
@@ -1947,6 +2071,9 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         // Clear: back to the global fields for this session.
         if (planArg === 'off') {
           const had = clearSessionRolesOverride(sessionKey)
+          // v0.28.0: mirror the clear into the session projection (whole-value
+          // null write) so the client hint bar drops back to the global plan.
+          try { appendModeRecord(session, ROLES_EVENT_TYPE, { override: null }) } catch { /* display-only */ }
           presetDiag({ event: 'use-session-apply', preset: '', label: '', cleared: true, had })
           return {
             kind: 'success' as const,
@@ -2045,6 +2172,16 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
           roles: overrideRoles,
           appliedAt: new Date().toISOString(),
         })
+        // v0.28.0: publish the same override as an ignorable session record so
+        // the projection face (`cyberneticsSessionPlan`) — and through it the
+        // client hint bar / pill — reflects the SESSION plan instead of the
+        // global `presetPlan`. Display + resume replay only; dispatch keeps
+        // reading the in-memory store above.
+        try {
+          appendModeRecord(session, ROLES_EVENT_TYPE, {
+            override: { preset: planArg, label: overrideLabel, roles: overrideRoles, appliedAt: new Date().toISOString() },
+          })
+        } catch { /* display-only: never fail the command over the record */ }
         presetDiag({
           event: 'use-session-apply',
           preset: planArg,
@@ -2109,7 +2246,9 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       'into this session when it settles — next-step while running, next-turn wake while idle); collect ' +
       'folds a finished background round into its decision; cancel aborts a running round ' +
       '(use when a user correction must interrupt the current task agent); list shows every goal on this ' +
-      'session board. New task: pass title + brief (a complete, self-contained work order — the task agent ' +
+      'session board; wait parks a goal on a human action (restart, refresh, a decision, a credential) by ' +
+      'pausing the HOST goal — a text-only "still waiting" reply does NOT stop the goal-round driver, which ' +
+      'keeps issuing rounds until the durable phase changes. New task: pass title + brief (a complete, self-contained work order — the task agent ' +
       'has NO conversation history) to create a goal; one session supports multiple concurrent goals. ' +
       'revise is the ONLY goal-change verb and it is append-only: it creates a NEW goal (parentGoalId = old ' +
       'goal, inherited depth/executor/role/objective unless overridden), starts that goal\'s first round, and ' +
@@ -2124,8 +2263,12 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       properties: {
         action: {
           type: 'string',
-          enum: ['round', 'start', 'collect', 'cancel', 'revise', 'list'],
-          description: 'round=同步执行一轮（默认）| start=后台启动一轮并立即返回 | collect=折叠已完成的后台轮 | cancel=中止正在运行的轮（修正场景）| revise=追加式修正：为新目标建新 goal 并启动第 1 轮，旧 goal 置 superseded | list=查看本会话全部 goal。',
+          enum: ['round', 'start', 'collect', 'cancel', 'revise', 'list', 'wait'],
+          description: 'round=同步执行一轮（默认）| start=后台启动一轮并立即返回 | collect=折叠已完成的后台轮 | cancel=中止正在运行的轮（修正场景）| revise=追加式修正：为新目标建新 goal 并启动第 1 轮，旧 goal 置 superseded | list=查看本会话全部 goal | wait=把 goal 停在人类动作上：暂停宿主 goal（driver 不再自动续轮）、把等待原因记在 goal 板上。需要用户重启/刷新/做决定/提供信息时必须用它，纯文本回复不会停止轮转。',
+        },
+        note: {
+          type: 'string',
+          description: 'wait：一行说明用户具体要做什么（如「重启 DSH 并硬刷新浏览器后确认横幅显示会话方案」）。会写进 goal 板与恢复提示，便于事后追溯。',
         },
         goalId: {
           type: 'string',
@@ -2206,6 +2349,17 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         },
       },
       render: (_args: unknown, value: any) => {
+        if (value.waiting) {
+          return [{
+            type: 'text',
+            text:
+              `goal ${value.goalId}（${value.title ?? ''}）已停在人类动作上：${value.waiting.reason} — ${value.waiting.note}\n` +
+              (value.hostGoalPaused === true
+                ? '宿主 goal 已置 paused，goal-round driver 不会再自动续轮。'
+                : '宿主 goal 未变更（不是当前 focus goal 或已暂停），driver 已 disarm。') +
+              `\n${value.resume ?? ''}`,
+          }]
+        }
         if (value.board) {
           const lines = (value.board as any[]).map((g) =>
             `${g.goalId} [${g.status}${g.running ? '/running' : ''}] R${g.round} ${g.title ?? ''} — ${g.subgoal}`)
@@ -2231,7 +2385,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       },
     },
     async execute(args: {
-      action?: 'round' | 'start' | 'collect' | 'cancel' | 'revise' | 'list'
+      action?: 'round' | 'start' | 'collect' | 'cancel' | 'revise' | 'list' | 'wait'
       goalId?: string
       title?: string
       brief?: string
@@ -2239,6 +2393,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       depth?: 'quick' | 'full'
       role?: string
       reason?: string
+      note?: string
       objective?: string
       abortPrevious?: boolean
       executor?: 'ephemeral' | 'persistent'
@@ -2253,6 +2408,9 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       if (!parent?.session) throw new Error('cybernetics tool requires a calling agent session')
       const root = workingDirectory.get(parent.session)
       const action = args.action ?? 'round'
+      // v0.29.0: any real cybernetics activity is progress — the stall
+      // watchdog only counts driver rounds that produced nothing.
+      stallStreaks.delete(parent)
 
       const sessionId = typeof parent.session?.id === 'string' && parent.session.id.length > 0
         ? parent.session.id
@@ -2388,6 +2546,50 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       // A goal adopted from the dsh-goal focus slot joins the board here; make
       // it visible in the tab even when this call changes nothing else.
       await publishBoard()
+
+      // --- wait (v0.29.0): park the goal on a human action -------------------
+      // The measured field failure this verb exists for: a goal waiting on
+      // "restart the host + hard-refresh the browser" left its turn with text
+      // only, so the durable phase stayed 'active' and dsh-goal-round-driver
+      // re-issued `<goal_round>` ~120 times, each turn answering "仍在等待你的
+      // 重启…保持静默". Nothing about that loop is recoverable from the
+      // transcript afterwards, which is the second half of the report. 'wait'
+      // is the explicit state: the plugin records WHAT the human must do,
+      // pauses the host goal (one resumable card, no auto-continue), and keeps
+      // the reason on the board for traceability. It needs no workflow engine.
+      if (action === 'wait') {
+        const allowedReasons: readonly string[] = ['human-input', 'met', 'failed', 'round-cap', 'goal-questionable', 'no-goal']
+        const reasonArg = typeof args.reason === 'string' ? args.reason.trim() : ''
+        const reason: ResumableReason = allowedReasons.includes(reasonArg) ? (reasonArg as ResumableReason) : 'human-input'
+        const note = typeof args.note === 'string' ? args.note.trim() : ''
+        const fallback = reason === 'met' ? '验收已通过；等待用户确认完成' : '等待用户行动后恢复'
+        // Park means "no more rounds until the human acts": an in-flight round
+        // is aborted first, otherwise its settle would fold a fresh decision
+        // and could relaunch work behind a parked goal.
+        const inFlight = running.get(loop.goalId!)
+        if (inFlight) {
+          try { inFlight.run.cancel('goal parked on a human action (wait)') } catch { /* best-effort */ }
+          activeRounds.delete(loop.goalId!)
+        }
+        loop.status = reason === 'met' ? 'met' : 'paused'
+        loop.paused = { reason, note: note.length > 0 ? note : fallback }
+        // Durable stop (what survives the turn boundary) + the process-local
+        // grant revocation as a belt-and-braces for an id-mismatched board goal.
+        const hostGoalPaused = pauseHostGoal(parent, goals, loop.goalId, { force: true })
+        try { goals.disarm(parent) } catch { /* best-effort */ }
+        await publishBoard()
+        return {
+          goalId: loop.goalId,
+          title: loop.title,
+          status: loop.status,
+          waiting: loop.paused,
+          hostGoalPaused,
+          ...(inFlight ? { cancelledRound: inFlight.round } : {}),
+          resume:
+            `用户完成「${loop.paused.note}」后：调用 cybernetics { action: "round", goalId: ${JSON.stringify(loop.goalId)} }` +
+            ' 或 update_goal resume 重新 arm；在此之前不要自动续轮。',
+        }
+      }
 
       // Flat settings-panel model fields fold into the canonical roles shape:
       // an unset field leaves its role untouched = inherit the session agent.
@@ -2566,7 +2768,12 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         const round = started.round as number
         const handle: RunningRound = { goalId: target.goalId!, round, parent, root, loop: target, config: (started.config as ControllerConfig) ?? controllerConfig, run: started }
         running.set(target.goalId!, handle)
+        // v0.29.0: visible to the stall watchdog — a goal with a round in
+        // flight is working, not stalled (the driver legitimately wakes the
+        // session agent for "background round still running" turns).
+        activeRounds.add(target.goalId!)
         started.result.then(async (settled: any) => {
+          activeRounds.delete(target.goalId!)
           handle.settled = settled
           // Superseded goal (revise with abortPrevious: false): the successor
           // carries the work from here — no notice of any kind, and release
@@ -2637,7 +2844,10 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
           // (item ④ — the session agent merely TEXT-replying to a human-input
           // pause must not let the driver fire another round). A cancelled
           // goal folds silently (no notice, item ④); everything else sends
-          // the single graded notice (items ①+②).
+          // the single graded notice (items ①+②). v0.29.0: the durable HOST
+          // pause is what actually survives the turn boundary — disarm alone
+          // leaves phase 'active' and the driver re-wakes the agent.
+          pauseHostGoal(parent, goals, loop.goalId)
           try { goals.disarm(parent) } catch { /* driver disarming is best-effort */ }
           await publishBoard()
           if (!silent) notifyPauseDecision(parent, loop, handle.round, decision)
@@ -2758,6 +2968,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         const h = running.get(loop.goalId!)
         if (!h) return { goalId: loop.goalId, cancelled: '该 goal 当前没有运行中的轮' }
         loop.status = 'cancelled'
+        activeRounds.delete(loop.goalId!)
         h.run.cancel(args.brief ?? 'session agent 决定终止（用户修正）')
         await publishBoard()
         return { goalId: loop.goalId, round: h.round, cancelled: '已请求中止；完成通知到达后请 collect 折叠结果' }
@@ -2775,8 +2986,12 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         applyDecision(h.loop, h.round, result, decision)
         // v0.26.0 item ④: any pause-class decision stops the goal-round
         // driver's automatic continuation — resuming requires the user's
-        // explicit resume (update_goal resume) or a new round.
-        if (decision.action !== 'continue') { try { goals.disarm(parent) } catch { /* best-effort */ } }
+        // explicit resume (update_goal resume) or a new round. v0.29.0 adds
+        // the durable host pause, so the stop outlives this call.
+        if (decision.action !== 'continue') {
+          pauseHostGoal(parent, goals, h.loop.goalId, { force: true })
+          try { goals.disarm(parent) } catch { /* best-effort */ }
+        }
         running.delete(loop.goalId!)
         await disposeOnce(h)
         // Round settlement decision applied — republish (round / status / subgoal).
@@ -2803,10 +3018,12 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
 
       // Blocking round (default). Both substrates expose {round, result, dispose}.
       const handle: any = await startAnyRound(loop, exec.signal)
+      activeRounds.add(loop.goalId!)
       let settled: any
       try {
         settled = await handle.result
       } finally {
+        activeRounds.delete(loop.goalId!)
         await handle.dispose()
       }
       const { result, decision } = await foldRound(root, handle.round, settled, loop, controllerConfig)
@@ -2815,8 +3032,11 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       loop.models = { round: result.round ?? handle.round, agents: result.agents ?? {} }
       applyDecision(loop, result.round, result, decision)
       // v0.26.0 item ④: pause-class decision → stop driver auto-continuation
-      // (same rule as the collect path above).
-      if (decision.action !== 'continue') { try { goals.disarm(parent) } catch { /* best-effort */ } }
+      // (same rule as the collect path above). v0.29.0: durable host pause.
+      if (decision.action !== 'continue') {
+        pauseHostGoal(parent, goals, loop.goalId, { force: true })
+        try { goals.disarm(parent) } catch { /* best-effort */ }
+      }
       // Round settlement decision applied — republish (round / status / subgoal).
       await publishBoard()
       return { goalId: loop.goalId, round: result.round, decision, result, ...briefWarning(loop) }
@@ -2964,6 +3184,17 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
           ),
           appliedAt: new Date().toISOString(),
         })
+        // v0.28.0: publish the auto recommendation into the session-plan
+        // projection too (same record shape as the `use <id>` branch) so the
+        // hint bar shows the session plan after the tool hop lands.
+        try {
+          const autoSession = (exec?.agent as { session?: unknown } | undefined)?.session
+          if (autoSession && typeof (autoSession as { append?: unknown })?.append === 'function') {
+            appendModeRecord(autoSession, ROLES_EVENT_TYPE, {
+              override: getSessionRolesOverride(sessionKey) ?? null,
+            })
+          }
+        } catch { /* display-only */ }
         presetDiag({ event: 'use-session-apply', preset: PRESET_AUTO_ID, label: presetChoiceLabel(PRESET_AUTO_ID), picks, cleared: false })
         return {
           status: 'applied',
@@ -2992,6 +3223,73 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
   disposers.push(presetRecommendToolDisposer)
 
   return () => { disposer(); disposers.forEach((d) => d()) }
+}
+
+/**
+ * v0.29.0: goals whose cybernetics round is currently in flight (process
+ * local). The goal-round stall watchdog reads it so a goal that is *working*
+ * in the background is never mistaken for a stalled one — the driver may
+ * legitimately wake the session agent for a "background round still running"
+ * turn while the round settles.
+ */
+const activeRounds = new Set<string>()
+
+/**
+ * v0.29.0: stop the HOST goal, not only the process-local driver grant.
+ *
+ * `ctx.goals.disarm()` never touches the durable phase, so a goal whose turn
+ * ended without a tool call stays 'active' and dsh-goal-round-driver keeps
+ * issuing `<goal_round>` prompts (field report: ~120 identical "仍在等待…保持
+ * 静默" turns before a human interrupted). Pausing flips the durable phase —
+ * completion, pause and blocking all suppress continuation — leaves exactly
+ * ONE resumable card, and keeps the objective on the「目标」tab so the goal is
+ * still identifiable after time has passed.
+ *
+ * Best-effort by contract: a board goal that is not the host focus (id
+ * mismatch), an already-paused goal, and an older host without `pause` all
+ * return false instead of throwing into the caller.
+ */
+function pauseHostGoal(parent: any, goals: any, goalId: string | undefined, options: { force?: boolean } = {}): boolean {
+  if (!goalId || !goals || typeof goals.pause !== 'function') return false
+  // dsh-goal-round-driver aborts a RUNNING turn on a pause it did not see
+  // initiated by that same agent ("host-initiated pause also aborts the turn
+  // already running"). A model-initiated pause — inside the agent's own tool
+  // call — is safe, so `force` marks the call sites that provably run there.
+  // The async background fold is the one path that can land while the session
+  // agent is busy with unrelated work; it leaves a running turn alone and
+  // relies on the disarm (the notice then re-parks it in-turn).
+  if (options.force !== true && parent?.status === 'running') return false
+  try {
+    const view = goals.get(parent)
+    if (!view || view.id !== goalId || view.phase !== 'active') return false
+    goals.pause(parent, { id: view.id, revision: view.revision })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * v0.29.0 stall card text: the goal-round watchdog pauses a goal that keeps
+ * waking the session agent without producing any cybernetics activity. The
+ * notice names the goal AND quotes its objective, which is the second half of
+ * the user report: after a while the transcript alone could no longer say what
+ * the goal was. It is wrapped in a versioned tag with its own source kind so a
+ * GUI may fold it, and it asks for one dsh-ui card when the host supports one.
+ */
+export function stallNoticeText(goalId: string, title: string | undefined, objective: string, rounds: number): string {
+  const preview = objective.replace(/\s+/g, ' ').trim().slice(0, 240)
+  return (
+    `<cybernetics_stall notice="goal-paused">\n` +
+    `Goal: ${JSON.stringify(goalId)} (${title ?? ''})\n` +
+    `已暂停：连续 ${rounds} 个目标轮没有任何 cybernetics 活动（没有开轮、没有调用本工具），判定为空转。\n` +
+    (preview ? `目标原文: ${preview}\n` : '') +
+    `该 goal 的宿主 phase 已置 paused，goal-round driver 不会再自动开轮。\n\n` +
+    `本回合不要启动新轮、不要改动工作区。若宿主支持 dsh-ui：请渲染一张「目标已暂停」卡片（\`\`\`dsh-ui 围栏，"panel": true），` +
+    `给出目标标题、目标原文摘要、暂停原因与恢复方式；宿主不支持时用一句话向用户说明即可。\n` +
+    `恢复：用户确认后调用 cybernetics { action: "round", goalId: ${JSON.stringify(goalId)} } 或 update_goal resume（会重新 arm）。\n` +
+    `</cybernetics_stall>`
+  )
 }
 
 /** Fold a controller decision back into the loop's durable-ish state. */
@@ -3082,15 +3380,27 @@ export function pauseNoticeText(loop: LoopState, round: number, decision: Contro
   const reason = decision.reason
   const note = decision.note
   const cardNeeded = reason === 'human-input' || reason === 'met' || reason === 'failed'
+  const preview = String(loop.objective ?? '').replace(/\s+/g, ' ').trim().slice(0, 200)
+  // v0.29.0: the host goal is paused by the caller (pauseHostGoal) — say so,
+  // and say how to resume, so a notice read much later still answers "what was
+  // this goal and what do I do about it".
+  const resumeLine =
+    `恢复方式: 用户确认后调用 cybernetics { action: "round", goalId: ${JSON.stringify(loop.goalId)} } ` +
+    '或 update_goal resume。\n' +
+    '停产: 本决策已撤销 goal-round driver 的自动续跑；若该 goal 的宿主 phase 仍是 active（本轮在' +
+    `工具调用之外结算，未做 durable pause），先调用 cybernetics { action: "wait", goalId: ${JSON.stringify(loop.goalId)}, note } ` +
+    '把它停到 paused，再用纯文本向用户说明。\n'
   const cardInstruction = cardNeeded
     ? `\n\n若宿主支持 dsh-ui：请渲染一张结构化等待卡片（\`\`\`dsh-ui 围栏，"panel": true），围绕下面的决策说明给出选项（choices/按钮），用户点选结果作为恢复输入；不要在本回合自动续轮。宿主不支持 dsh-ui 时直接降级为纯文本：向用户转述下面的决策说明并等待用户指示。`
     : `\n\n不要在本回合自动续轮；等待用户明确 resume（update_goal resume）或新的 round 指令后再继续。`
   return (
     `<cybernetics_round notice="cybernetics-round-notice">\n` +
     `Goal: ${JSON.stringify(loop.goalId)} (${loop.title ?? ''})\n` +
+    (preview ? `目标原文: ${preview}\n` : '') +
     `Round: ${round}\n` +
     `Decision: pause (reason: ${reason})\n` +
     (note ? `说明: ${note}\n` : '') +
+    resumeLine +
     cardInstruction +
     `\n</cybernetics_round>`
   )

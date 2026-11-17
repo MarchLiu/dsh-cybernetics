@@ -90,6 +90,14 @@ export interface GoalView {
   round: number
   /** Current subgoal of the inner correction loop. */
   subgoal?: string
+  /**
+   * v0.29.0 waiting state: why a paused/met goal is parked and what the
+   * human must do (cybernetics action 'wait' or a pause-class decision).
+   * Rendered beside the status so a goal found hours later still explains
+   * itself without replaying the conversation.
+   */
+  pausedReason?: string
+  pausedNote?: string
   /** Append-only lineage: the goal this one was revised from. */
   parentGoalId?: string
   /** Set when a revision replaced this goal: the successor's goalId. */
@@ -263,6 +271,12 @@ function normalizeGoal(goal: GoalView): GoalView {
       : {}),
     round: Number.isFinite(goal.round) ? Number(goal.round) : 0,
     ...(typeof goal.subgoal === 'string' && goal.subgoal.length > 0 ? { subgoal: goal.subgoal } : {}),
+    ...(typeof goal.pausedReason === 'string' && goal.pausedReason.length > 0
+      ? { pausedReason: goal.pausedReason }
+      : {}),
+    ...(typeof goal.pausedNote === 'string' && goal.pausedNote.length > 0
+      ? { pausedNote: goal.pausedNote }
+      : {}),
     ...(typeof goal.parentGoalId === 'string' && goal.parentGoalId.length > 0
       ? { parentGoalId: goal.parentGoalId }
       : {}),
@@ -341,6 +355,8 @@ function toGoalView(loop: LoopState, now: number): GoalView {
     ...(loop.memberName ? { memberName: loop.memberName } : {}),
     round: Number.isFinite(loop.round) ? loop.round : 0,
     ...(loop.subgoal ? { subgoal: loop.subgoal } : {}),
+    ...(loop.paused?.reason ? { pausedReason: loop.paused.reason } : {}),
+    ...(loop.paused?.note ? { pausedNote: loop.paused.note } : {}),
     ...(loop.parentGoalId ? { parentGoalId: loop.parentGoalId } : {}),
     ...(loop.supersededBy ? { supersededBy: loop.supersededBy } : {}),
     ...(loop.source ? { source: loop.source } : {}),

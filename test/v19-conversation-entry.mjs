@@ -212,7 +212,11 @@ function chatEntryButtons(nodes) {
   // Source-level pins: the guarded owner-prop seam, the stable view id and the
   // v0.18.3 home focus/one-shot consume point.
   const src = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
-  assert.match(src, /typeof props\.openView !== 'function'\) return null/, 'the entry is guarded (no openView → no render)')
+  // v0.30.1: the guard widened — the entry renders when either the main-area
+  // seam (openView) or the sidebar seam (openHome) exists; both missing
+  // (legacy hosts) still renders null.
+  assert.match(src, /typeof props\.openView === 'function'/, 'the openView seam is probed')
+  assert.match(src, /typeof props\.openHome === 'function'/, 'the sidebar openHome seam is probed (v0.30.1)')
   assert.match(src, /const CHAT_VIEW_ID = 'chat'/, "the chat view id is pinned to 'chat'")
   assert.match(src, /const HOME_VIEW_FOCUS = 'cybernetics-home'/, 'the home focus tag is stable')
   assert.match(src, /props\.openView\(CHAT_VIEW_ID, HOME_VIEW_FOCUS\)/, 'click invokes openView(chat, cybernetics-home)')

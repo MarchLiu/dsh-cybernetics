@@ -154,7 +154,12 @@ export type ControllerDecision =
   | { action: 'pause'; reason: 'met' | 'goal-questionable' | 'human-input' | 'round-cap' | 'failed' | 'no-goal'; note: string }
 
 /** Reason a paused loop can resume: never `met` — completion needs user confirmation, not a resume. */
-export type ResumableReason = 'goal-questionable' | 'human-input' | 'round-cap' | 'failed' | 'no-goal'
+/**
+ * Why a goal is parked. `met` (v0.29.0) is the "verify passed, waiting for the
+ * user's confirmation" park: the status is `met`, and the note records what
+ * the human must confirm, so a goal found later explains itself.
+ */
+export type ResumableReason = 'goal-questionable' | 'human-input' | 'round-cap' | 'failed' | 'no-goal' | 'met'
 
 /** One child agent a goal's rounds spawned (v0.14 goal-agent tracking). */
 export interface GoalAgentRecord {

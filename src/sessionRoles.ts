@@ -128,3 +128,90 @@ export function formatSessionRolesOverride(override: SessionRolesOverride): stri
     })
     .join(' ')
 }
+
+// --- v0.28.0 session-plan projection -----------------------------------------
+//
+// Defect this closes: `/cybernetics use <id>` (v0.25.5) stored the override in
+// the in-memory `store` Map above, which NOTHING outside the host process can
+// see — so the client hint bar / pill kept resolving its plan label from the
+// GLOBAL `presetPlan` config field, and the user's session-level switch was
+// invisible (「横幅仍显示全局默认方案」). Mirroring src/sessionMode.ts: the
+// apply/clear paths append one ignorable plugin record
+// (`plugin:cybernetics/roles`, whole-value write) and this projection folds it
+// into a session-projections face (`cyberneticsSessionPlan`) the browser half
+// reads via `projections.faceOf(...)`. Display + replay only: the DISPATCH
+// read point keeps using the in-memory store (already populated by the same
+// command that appends the record), so this stays v0.25.5-compliant —
+// session-scoped, zero settings writes.
+
+/** Session log event type carrying the per-session plan override. */
+export const ROLES_EVENT_TYPE = 'plugin:cybernetics/roles'
+
+/** Projection registry key for the folded session-plan state. */
+export const ROLES_PROJECTION_KEY = 'cyberneticsSessionPlan'
+
+/** Folded projection state: the override, or null = follow global. */
+export interface SessionPlanState {
+  override: SessionRolesOverride | null
+}
+
+/** Duck-typed Zod stand-in (see src/sessionMode.ts for the rationale). */
+interface SchemaLike<T> {
+  parse(value: unknown): T
+}
+
+const passThrough = <T>(): SchemaLike<T> => ({ parse: (value) => value as T })
+
+export interface SessionPlanProjectionDefinitionLike {
+  key: typeof ROLES_PROJECTION_KEY
+  stateSchema: SchemaLike<SessionPlanState>
+  init(header: unknown, inheritedEventCount: number): SessionPlanState
+  apply(state: SessionPlanState, event: { type: string; data?: unknown }): SessionPlanState
+  wire: {
+    viewSchema: SchemaLike<SessionPlanState>
+    view(state: SessionPlanState): SessionPlanState
+  }
+  stateVersion: number
+}
+
+/** Normalize one record payload into a whole-value state write (garbage heals to null). */
+function planStateOf(data: unknown): SessionPlanState {
+  if (data === null || typeof data !== 'object') return { override: null }
+  const candidate = (data as { override?: unknown }).override
+  if (candidate === null || candidate === undefined) return { override: null }
+  if (typeof candidate !== 'object') return { override: null }
+  const c = candidate as Record<string, unknown>
+  if (typeof c.preset !== 'string' || typeof c.label !== 'string') return { override: null }
+  return {
+    override: {
+      preset: c.preset,
+      label: c.label,
+      roles: (c.roles !== null && typeof c.roles === 'object' ? c.roles : {}) as SessionRolesOverride['roles'],
+      appliedAt: typeof c.appliedAt === 'string' ? c.appliedAt : '',
+    },
+  }
+}
+
+/**
+ * The projection definition for `ctx.sessionProjections.register()`. Every
+ * `plugin:cybernetics/roles` event is a whole-value write ({ override: … |
+ * null }); last write wins — append-only history, no delta merge.
+ */
+export function cyberneticsSessionPlanProjection(): SessionPlanProjectionDefinitionLike {
+  return {
+    key: ROLES_PROJECTION_KEY,
+    stateSchema: passThrough<SessionPlanState>(),
+    init: () => ({ override: null }),
+    apply(state, event) {
+      if (event?.type !== ROLES_EVENT_TYPE) return state
+      // A fresh object per owned event: the host republishes only when the
+      // view reference changes (same convention as sessionMode.ts).
+      return planStateOf(event.data)
+    },
+    wire: {
+      viewSchema: passThrough<SessionPlanState>(),
+      view: (state) => state,
+    },
+    stateVersion: 1,
+  }
+}

@@ -460,7 +460,7 @@ let goalId
   {
     const silent = Config['~standard'].validate({}).value
     assert.equal(silent.gateMode, undefined, 'schema has no gateMode default (an absent user value stays absent)')
-    assert.equal(silent.hardGate.get?.(), true, 'hardGate still defaults on (volatile: live reference)')
+    assert.equal(silent.hardGate.get?.(), false, 'hardGate defaults off since v0.8.11 (opt-in; volatile: live reference)')
     assert.equal(Config['~standard'].validate({ gateMode: 'denylist' }).value.gateMode, 'denylist',
       'explicit denylist survives schema resolution (user intent preserved)')
   }
@@ -484,7 +484,8 @@ let goalId
   }
   apply(ctx7, { implicitTrigger: false })
   // v0.9.0: two projections register — cyberneticsGoals + cyberneticsMode.
-  assert.equal(registered.length, 2, 'projection units registered (goals + mode)')
+  // v0.28.0: + cyberneticsSessionPlan (`use <id>` per-session plan display).
+  assert.equal(registered.length, 3, 'projection units registered (goals + mode + session plan)')
   const unit = registered.find((d) => d.key === 'cyberneticsGoals')
   assert.ok(unit, 'goals projection registered')
   assert.equal(unit.key, 'cyberneticsGoals', 'projection key drives client faceOf()')
@@ -508,6 +509,18 @@ let goalId
   const legacy = unit.apply(state0, { type: 'cybernetics/goals', data: { goals: [goalV] } })
   assert.notStrictEqual(legacy, state0, 'pre-fix event name still folds (older logs restore)')
   assert.strictEqual(unit.wire.view(unit.wire.viewSchema.parse(state1)), state1, 'wire view is a passthrough')
+  // v0.28.0: the third projection exposes the per-session `use <id>` plan
+  // override (`cyberneticsSessionPlan`), whole-value {override | null} state.
+  const planUnit = registered.find((d) => d.key === 'cyberneticsSessionPlan')
+  assert.ok(planUnit, 'session-plan projection registered')
+  assert.deepEqual(planUnit.init(), { override: null }, 'no override → global plan decides')
+  const planApplied = planUnit.apply(planUnit.init(), { type: 'plugin:cybernetics/roles', data: { override: { preset: 'p', label: 'L', roles: {}, appliedAt: 't' } } })
+  assert.equal(planApplied.override?.label, 'L', 'roles record folds the override')
+  assert.strictEqual(planUnit.apply(planApplied, { type: 'plugin:cybernetics/roles', data: { override: null } }).override, null,
+    '`use off` clears back to the global plan')
+  assert.strictEqual(planUnit.apply(planApplied, { type: 'user/message', data: {} }), planApplied,
+    'unrelated events keep the state reference')
+  assert.equal(planUnit.wire.view(planUnit.wire.viewSchema.parse(planApplied)), planApplied, 'wire view passthrough')
   console.log('✓ 17 projection unit: key cyberneticsGoals, whole-value fold, unrelated events keep reference')
 }
 
@@ -2691,7 +2704,7 @@ console.log(JSON.stringify({
   }
   const form57 = volatileForm57(Config)
   assert.deepEqual(Object.keys(form57.dict ?? {}).sort(),
-    ['allGoalsMode', 'customPresets', 'hardGate', 'hintLocation', 'inputPolicy', 'maxConcurrentRounds', 'noticePolicy', 'presetPlan', 'presetRecommendation', 'roundsPerSubgoal', 'smartAgentModelSelection', 'taskAgentModel', 'taskAgentReasoningEffort', 'triageAgentModel', 'triageAgentReasoningEffort', 'verifyAgentModel', 'verifyAgentReasoningEffort'],
+    ['allGoalsMode', 'customPresets', 'hardGate', 'hintLocation', 'inputPolicy', 'maxConcurrentRounds', 'noticePolicy', 'presetPlan', 'presetRecommendation', 'roundsPerSubgoal', 'sidebarAutoOpenControl', 'sidebarAutoOpenGoal', 'smartAgentModelSelection', 'taskAgentModel', 'taskAgentReasoningEffort', 'triageAgentModel', 'triageAgentReasoningEffort', 'verifyAgentModel', 'verifyAgentReasoningEffort'],
     'the served settings form exposes exactly the seventeen volatile fields (v0.17 added the preset-plan fields, v0.18.2 removed the auto-recommend-route input row, v0.19 added customPresets; roles still not served since v0.8.4)')
   assert.equal(isVolatilePath57(Config, ['roles']), false,
     'a roles write path is NOT volatile (v0.8.4): the panel neither serves nor writes it')
@@ -2728,14 +2741,14 @@ console.log(JSON.stringify({
     const hostForm = hostSchema.volatileForm(Config)
     assert.notEqual(hostForm, undefined, 'host volatileForm serves a form for the current schema')
     assert.deepEqual(Object.keys(hostForm.dict ?? {}).sort(),
-      ['allGoalsMode', 'customPresets', 'hardGate', 'hintLocation', 'inputPolicy', 'maxConcurrentRounds', 'noticePolicy', 'presetPlan', 'presetRecommendation', 'roundsPerSubgoal', 'smartAgentModelSelection', 'taskAgentModel', 'taskAgentReasoningEffort', 'triageAgentModel', 'triageAgentReasoningEffort', 'verifyAgentModel', 'verifyAgentReasoningEffort'],
+      ['allGoalsMode', 'customPresets', 'hardGate', 'hintLocation', 'inputPolicy', 'maxConcurrentRounds', 'noticePolicy', 'presetPlan', 'presetRecommendation', 'roundsPerSubgoal', 'sidebarAutoOpenControl', 'sidebarAutoOpenGoal', 'smartAgentModelSelection', 'taskAgentModel', 'taskAgentReasoningEffort', 'triageAgentModel', 'triageAgentReasoningEffort', 'verifyAgentModel', 'verifyAgentReasoningEffort'],
       'the REAL host volatileForm serves exactly the seventeen volatile fields (v0.17 added the preset-plan fields, v0.18.2 removed the auto-recommend-route input, v0.19 added customPresets; roles is off the panel since v0.8.4)')
     assert.equal(Object.hasOwn(hostForm.dict ?? {}, 'roles'), false, 'the host form does not serve roles any more')
     // v0.18.2: the removed auto-recommend-route field is gone from the schema
     // entirely (name assembled at runtime — zero literal occurrences here).
     const removedField = ['preset', 'Recommend', 'Model'].join('')
     assert.equal(Object.hasOwn(hostForm.dict ?? {}, removedField), false, 'v0.18.2: the removed input is off the panel')
-    for (const path of [['roundsPerSubgoal'], ['maxConcurrentRounds'], ['taskAgentModel'], ['verifyAgentModel'], ['triageAgentModel'], ['allGoalsMode'], ['hardGate'], ['inputPolicy'], ['noticePolicy'], ['taskAgentReasoningEffort'], ['verifyAgentReasoningEffort'], ['triageAgentReasoningEffort'], ['smartAgentModelSelection'], ['presetPlan'], ['presetRecommendation']]) {
+    for (const path of [['roundsPerSubgoal'], ['maxConcurrentRounds'], ['taskAgentModel'], ['verifyAgentModel'], ['triageAgentModel'], ['allGoalsMode'], ['hardGate'], ['inputPolicy'], ['noticePolicy'], ['taskAgentReasoningEffort'], ['verifyAgentReasoningEffort'], ['triageAgentReasoningEffort'], ['smartAgentModelSelection'], ['presetPlan'], ['presetRecommendation'], ['sidebarAutoOpenGoal'], ['sidebarAutoOpenControl']]) {
       assert.equal(hostSchema.isVolatilePath(Config, path), true, `host write gate accepts ${path.join('.')}`)
     }
     assert.equal(hostSchema.isVolatilePath(Config, [removedField]), false, 'v0.18.2: the removed field is gone from the schema entirely')

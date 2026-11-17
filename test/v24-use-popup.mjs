@@ -193,12 +193,17 @@ function fakeCtx({ withCommandUi = true, withTransport = true, sessions, withEve
     slots: { inject: () => {}, register: () => ({}) },
     sessions: sessionsFull,
     inject(names, fn) {
-      assert.ok(Array.isArray(names) && names.includes('commandUi'), 'apply injects the commandUi namespace')
+      assert.ok(Array.isArray(names) && names.length > 0, 'inject takes a namespace list')
+      // v0.30.0: apply ALSO opens a child fiber for betterSidebar. This harness
+      // provides neither the service nor the sidebar, so that fiber must stay
+      // inactive (the real cordis behavior) — only the commandUi fiber runs.
+      if (!names.includes('commandUi')) return {}
       const scope = {
         effect: (fn2) => fn2(),
         get: (name) => (name === 'commandUi' ? commandUi : undefined),
       }
       fn(scope)
+      return {}
     },
     remote: {
       commands: withTransport
@@ -299,7 +304,12 @@ function fakeCtx({ withCommandUi = true, withTransport = true, sessions, withEve
 }
 
 // --- (d4) receipt listener: listing receipt opens the picker -----------------
+// v0.27.1: the open is DEFERRED to a microtask (the receipt fires synchronously
+// inside the host command submit transaction; deferring keeps the composer
+// machine out of the popup's focus/overlay interleaving), so every trigger is
+// followed by `await settleMicrotask()` before asserting.
 {
+  const settleMicrotask = () => new Promise((r) => setTimeout(r, 0))
   const { ctx, listeners, controllers } = fakeCtx({ withEvents: true })
   mod.apply(ctx)
   const fired = listeners.filter((l) => l.event === 'command/executed')
@@ -307,6 +317,7 @@ function fakeCtx({ withCommandUi = true, withTransport = true, sessions, withEve
 
   // the no-id use listing receipt → picker opens with a synthetic enter segment
   fired[0].fn('s9', 'cybernetics', LISTING_RECEIPT)
+  await settleMicrotask()
   const opened = controllers.get('s9')
   assert.ok(opened, 'session scope resolved through sessions.scope')
   assert.equal(opened.opened.length, 1, 'listing receipt opens the picker')
@@ -323,21 +334,25 @@ function fakeCtx({ withCommandUi = true, withTransport = true, sessions, withEve
   fired[0].fn('s9', 'cybernetics', undefined)
   fired[0].fn('s9', 'model', LISTING_RECEIPT)
   fired[0].fn('s9', 'plan', LISTING_RECEIPT)
+  await settleMicrotask()
   assert.equal(opened.opened.length, 0, 'applied/status/error/other-command events never open the picker')
 
   // gone session scope → silent no-op
   fired[0].fn('gone-session', 'cybernetics', LISTING_RECEIPT)
+  await settleMicrotask()
   const goneSessions = { subagentAddress: () => undefined, scope: () => undefined }
   const g = fakeCtx({ withEvents: true, sessions: goneSessions })
   g.mod = mod
   g.mod.apply(g.ctx)
   const gFired = g.listeners.filter((l) => l.event === 'command/executed')
   gFired[0].fn('s1', 'cybernetics', LISTING_RECEIPT) // must not throw
-  console.log('✓ (d4) listing receipt opens the picker; all other receipts/names gated out; gone scope is a silent no-op')
+  await settleMicrotask()
+  console.log('✓ (d4) listing receipt opens the picker (deferred); all other receipts/names gated out; gone scope is a silent no-op')
 }
 
 // --- (d4b) subagent sessions are gated out of the receipt-opened picker too --
 {
+  const settleMicrotask = () => new Promise((r) => setTimeout(r, 0))
   const subagentSessions = {
     subagentAddress: (id) => (id === 'child' ? { parentSessionId: 'root' } : undefined),
     scope: (id) => ({ sessionId: id }),
@@ -346,6 +361,7 @@ function fakeCtx({ withCommandUi = true, withTransport = true, sessions, withEve
   mod.apply(ctx)
   const fired = listeners.filter((l) => l.event === 'command/executed')
   fired[0].fn('child', 'cybernetics', LISTING_RECEIPT)
+  await settleMicrotask()
   assert.equal(controllers.get('child'), undefined, 'subagent session → no picker')
   console.log('✓ (d4b) subagent sessions gated out of the receipt picker')
 }

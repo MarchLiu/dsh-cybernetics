@@ -4,6 +4,125 @@
 > 当下的功能与使用方式以 [README.md](../README.md) 为准；协议细节见 [protocol.md](protocol.md)。
 > 约定：`src/` 改动需宿主重载生效；`lib/client.js` 改动需重启宿主（客户端模块图在宿主启动时构建）并刷新浏览器；`workflows/round.js` 改动热生效。
 
+## v0.30.1（2026-11-17）：侧边栏目标页补「回到主 agent 的对话」入口（同一 seam，主区行为不变）
+
+**问题**：主对话区「目标 / 控制」页签上的「对话 · 回到主 agent 的对话」入口在侧边栏的两个页面上不出现——`ConversationEntry` 旧实现要求 `props.openView`（会话页签渲染器合并的 owner prop，侧边栏组件永远拿不到），缺它直接 `return null`。
+
+**实现**（`lib/client.js`）：
+- **渲染条件放宽**：入口在 `openView`（主区，行为逐字节不变）或 `openHome`（侧边栏：`requestHome` + `uiWorkspace.openSession`）任一 seam 存在时渲染；两者皆缺（老宿主）仍渲染 null。
+- **同会话即时消费**：跨会话跳转原本依赖根会话 goal/control 视图**下一次 render** 的 mount-effect 消费请求；若根会话本来就停在本插件页签上，没有下一次 render，请求只能等 TTL 过期。新增页级 window 事件 `dsh-cybernetics:consume-home`（`dispatchHomeConsume`），入口点击后发布；`useHomeConsume`（GoalView/ControlView 共享 hook，取代两处重复的 mount-effect）监听并即时消费。侧边栏实例没有 `openView`，天然只听不发，不存在双跳。
+- **hook 兼容**：`useHomeConsume` 不用 `useRef`（离线测试的最小 react stub 没有它），两个 effect 均无依赖数组——监听器每次 render 用最新 props 闭包重绑（add/remove，廉价）；`window` 缺席（Node harness）只跳过监听腿。
+
+**测试**：`test/v31-sidebar-tabs.mjs` 补两条侧边栏入口断言（目标页出现「回到主 agent 的对话」按钮；点击落到 `openSession('s1')`）并收紧 chips 过滤（只认 openTip 前缀，避免把入口按钮误当 chip）；`v03/v20/v24/v18/v26/v29/v30/v31` + `plan-precedence.test.ts` 全绿；`node --check lib/client.js` 通过。
+
+**生效**：沿用本仓约定——`lib/client.js` 的客户端模块图在宿主启动时构建并驻留内存（`dsh-client-modules` 的 `record.bundle`），需**重启 dsh web 宿主 + 刷新浏览器**。本 profile 未启用 `dsh-client-hmr` watch（包在依赖里、无宿主接线），改文件本身不会触发重载。
+
+
+## v0.30.0（2026-11-17）：侧边栏「目标 / 控制」双页 + 新目标自动打开 + 控制页 agent 跳转（dsh-better-sidebar 集成）
+
+**需求**：① 新建 goal 后在 Web GUI 侧边栏就能看到「目标」页（能力不低于既有「目标」页签）；② 侧边栏同时提供「控制」页，并支持「跳到对应 agent 视图」——把某个 goal / 轮次定位到它 task/verify/triage 的执行会话，一键打开。
+
+**实现**（一套组件、两个宿主）：
+- **共享组件**：侧边栏页直接复用会话页签的 `GoalView` / `ControlView`（`goalViewProps` / `controlViewProps` 同一构造函数），没有复制 UI。
+- **注册方式（关键）**：`betterSidebar` 服务**不能**写进模块自身的 inject——那会把整个客户端模块（含两个会话页签）挂起在没有该服务的部署上；也不能直接读 `ctx.betterSidebar`——cordis 会抛 `cannot get property "betterSidebar" without inject`。改为**子 fiber** `ctx.inject(['betterSidebar'], …)`：服务缺席时子 fiber 静默挂起，服务出现（含后加载）时自动激活，服务消失（禁用 / 卸载 / HMR）时经 disposer 注销页面并停看板。旧版 / 不完整服务（缺 `registerTab`/`openTab`）直接判定不适用；单个 `registerTab` 抛重复 id 不影响另一个页。
+- **新 goal 自动打开**：看 `ctx.sessions.list` 的 `cyberneticsGoals` 值，按**会话**播种：某会话板子首次被观察到时把它现有 goal 记为既有（页面加载 / HMR / 宿主重启后板子重放都不会再开一次），此后出现**未见过的 goalId** 才算新 goal（阻塞轮、后台 `start`、`revise` 后继三条创建路径都会发布板子更新）。已知 goalId 的字段更新不触发。
+- **不抢焦点**：窄视口（< 768，与 better-sidebar 同阈值）或右栏展开在非本插件页面时，`openTab(seed, {sessionId})` 带 `reveal:false` 后台放置并点亮未读红点；其余聚焦打开。右栏状态经 `ctx.get('sidebarRight')` 探测（宿主公开面，缺席即视为空闲）。红点只在「当前会话 == 目标会话」时打（公开 store 面 `markUnread(type)` 仅当前会话），绝不标错会话；红点需要本插件页面曾挂载过一次（服务面不暴露 store）。
+- **控制页跳转**：`ControlGoalRow` 现在带当前 subgoal + 逐目标「关联智能体」chips（task/verify/triage），点击经 `uiWorkspace.openSession({parentSessionId, childSessionId, mode})` 打开该 agent 执行会话（与会话页签同一 seam）；无 workspace 服务时 chips 禁用而非报错。控制页新增一行跳转说明。
+- **开关**：`sidebarAutoOpenGoal`（默认开）/ `sidebarAutoOpenControl`（默认关——避免两页抢同一列）两个 volatile 布尔，加入宿主 `Config` 与设置卡片；关闭只影响自动打开，`+` 菜单手动打开不受影响；better-sidebar 自己的逐 tab 启用开关同样生效。
+- **i18n**：zh/en 各补 `control.jumpHint` 与两个开关的 label/hint（开关文案上一轮已在 locale 中，本轮补宿主 schema 与卡片字段）。
+
+**测试**：新增 `test/v31-sidebar-tabs.mjs`（9 节：无服务时 apply 不抛且绝不直接读服务、服务后到也能激活、两个 descriptor 的 id/title/order/single/description/component、目标页与控制页渲染同一组件、控制页 chips 点击落到 agent 会话、按会话播种与未见 goalId 触发、已知 goal 更新不触发、窄屏/右栏它页 → `reveal:false` + 红点且跨会话不打点、两个开关语义、右栏为本插件页时仍聚焦、注册重复 id 不影响另一页、不完整服务静默、禁用 tab 跳过、无会话列表仍注册、disposer 注销与停表、宿主 schema 默认值与 locale 键）。`test/v03-offline.mjs` 的 volatile 字段清单补两项；`test/v24-use-popup.mjs` 的 fake `inject` 适配新增子 fiber（非 commandUi 命名空间不激活）。全量离线套件通过（`test/relay-host-probe.mjs` 为既有环境漂移：第三方 `@deepseek-ai/dsh-user-approval` 现在要求 `approvalProjectionHandle`，与本轮改动无关）。
+
+**已知限制 / 未完成**：
+- 侧边栏页没有「对话」主页入口（`ConversationEntry` 依赖宿主只递给会话页签的 `openView` owner prop），因此侧边栏里少了这一条**回对话**入口；列表、卡片、子目标、按钮、agent 跳转均保留。
+- 红点只覆盖「当前会话」；对其它会话的后台打开靠 better-sidebar 的排队重放（切到该会话时出现），期间不打点。
+- 无浏览器可用（DevTools socket 关闭、GUI 需 auth token），无法做真机 GUI 截图验证；验证限于离线 harness（行为级）+ 契约级（better-sidebar 类型定义 + 其内置 `activateTasksPage` 语义）核对。
+
+**生效手段**：仅 `lib/client.js` + `src/index.ts`（Config 两字段 + 文档）——**重启宿主**并**硬刷新浏览器**；若 profile 里跑着 `pnpm run dev:web`，客户端插件 HMR 会自动重载客户端半。
+
+## v0.29.0（2026-11-17）：把 goal 停在人类动作上（`wait`）+ 空转看门狗——消除「保持静默」长程轮转循环与目标失忆
+
+**报告（截图 + 会话日志）**：一个 goal 的工作已完成、只等用户「重启宿主 + 硬刷新浏览器」验收。
+agent 每轮只回「仍在等待你的重启 + 硬刷新验证；保持静默。」，既不调工具也不改状态；随后
+`dsh-goal-round-driver` 每 2–6 秒再开一轮——同一会话连续 **120 轮**同一个一句话（`turn 145–264`，
+`session-a36a60a9`），直到用户插话才停。事后无法从对话正文追溯这个 goal 是什么，只能翻「目标」页签。
+
+**根因（不是 v0.26 ④ 失效）**：
+- `ctx.goals.disarm()`（v0.26 ④）**只撤销进程内续跑授权，不改 durable phase**：goal 仍是 `active`，
+  下一次 idle 就重新续轮；宿主文档亦说明 resume/重启后 driver 才会重新 arm。
+- 上一条 120 轮里 agent 从未调用 `cybernetics`（`ASSIST calls=[]`），因此**没有任何 pause 路径被触发**，
+  disarm 根本没机会执行；同理 pause 通知只发一次也无从谈起。
+- 该 goal（`goal-90f0b165`）不在 cybernetics board 上（是 `create_goal` 建的宿主 goal），插件原先
+  对「宿主 goal 空转」完全没有兜底。
+
+**修复**：
+- **新动作 `wait`**（`src/index.ts`）：`{ action:'wait', goalId?, reason?, note? }` → 板上
+  `status='paused'` + `paused={reason,note}` 并落盘；`goals.pause(agent, ref)` 把宿主 goal 的
+  **durable phase** 翻成 `paused`（顺带 disarm）；返回 `{ waiting, hostGoalPaused, resume }`，
+  render 直接说明"已暂停 + 恢复方式"。`met` 也走暂停（等用户确认完成）。不需要 workflow engine。
+- **所有 pause 决策都补上宿主 pause**：新增 `pauseHostGoal(parent, goals, goalId)`，在
+  collect / 阻塞 round / decision 后台三条路径与 `wait` 上调用；`goals.disarm` 保留为兜底。
+- **空转看门狗**（`agent/inbox/inserted`，与 input relay 同一监听器，避免遮蔽）：
+  ① goal 已在板上 parked（met/cancelled/superseded/paused 且带 reason）→ 陈旧 driver 轮，
+  开轮前就 `pause`+`disarm` 并投一条通知；② 连续 `GOAL_STALL_LIMIT=2` 个 goal 轮无任何
+  cybernetics 活动 → 判空转，暂停 + 一条通知。`cybernetics` 任何调用、任何用户输入、
+  以及 `activeRounds`（有轮在飞）都会清零计数——后台轮运行期间的唤醒不算空转。
+- **可追溯性**：`<cybernetics_stall>` 通知带 `source.kind='cybernetics-stall'`，正文含目标标题、
+  目标原文摘要、连续轮数、恢复命令；pause 通知新增 `目标原文:`/`恢复方式:` 两行；
+  `cyberneticsGoals` 投影新增 `pausedReason`/`pausedNote`，「目标」tab 渲染「等待中：<note>」。
+- **指引**：隐式段新增「WAITING FOR THE HUMAN」条目，ALL-GOALS 新增 RULE 6（禁止用
+  "still waiting/staying silent" 的纯文本回复收尾；需要人类动作必须 `wait`）。
+- **测试**：新增 `test/v30-goal-stall-pause.mjs`（7 节：stallNoticeText 自述性、wait 暂停宿主
+  goal+投影 pausedNote+render、pause 决策停宿主、parked 陈旧轮、连续 2 轮空转、有轮在飞不误杀、
+  客户端 locale/渲染/样式）。全量离线套件通过。
+- **生效手段**：`src/` + `lib/client.js` 同时改动——需**重启宿主**并**硬刷新浏览器**。
+
+## v0.28.0（2026-11-17）：会话预置方案可视化——`use <id>` 后提示条/横幅显示会话方案而非全局默认（症状③根因修复）
+
+**报告**：在会话执行 `/cybernetics use <方案>` 后，会话顶部的控制模式提示条仍显示配置页全局默认方案（如「deepseek 快速」）。
+
+**根因（文件:行号证据）**：
+- `use` 的会话覆盖只写入宿主进程内存（`src/sessionRoles.ts:52-77` 的 `store` Map；v0.25.5 会话级裁定，零 settings 写入）——客户端**没有任何通道**读到它。
+- 浏览器半的方案名解析只读全局配置：`lib/client.js` `resolvePlanName`（v0.25.3 引入）取 `cfg.presetPlan`（配置页写的那一个 volatile 字段）——所以切了会话方案后，提示条第三段仍渲染全局方案名。
+- 附带确认：服务端命令注册与执行链路是健康的——宿主会话日志（`~/.dsh/sessions/.../session.v4.jsonl.zstd`）中 `/cybernetics use` 的 `command/run`/`command/done` 均正常返回方案清单；「缺少方案名」一类体验来自弹层未开时只剩纯文本回执（弹层侧修复见 v0.27.1）。
+
+**修复**（仿 `src/sessionMode.ts` 的 mode 投影模式，全部插件侧）：
+- **服务端**（`src/sessionRoles.ts`）：新增 `plugin:cybernetics/roles` 可忽略会话记录 + `cyberneticsSessionPlan` 会话投影（whole-value 写入：apply 记 `{preset,label,roles,appliedAt}`、`use off` 记 `null`、坏载荷愈合为 null）。**仅显示 + resume/fork 重放**——派发读点仍读内存 store，v0.25.5「会话级、零全局写入」语义不变。
+- **服务端**（`src/index.ts`）：`use <id>` 应用、`use off` 清除、`use auto` 推荐 tool 第二跳落地三处，均在内存 store 写入后追加同形投影记录；apply() 注册第三个投影单元。
+- **客户端**（`lib/client.js`）：`modeIndicatorInject` 增取 `cyberneticsSessionPlan` face；`ComposerHint` 订阅之，新增 `sessionPlanLabel` —— 会话覆盖存在时第三段渲染「{方案名}（会话覆盖）」，否则回落 `resolvePlanName`（全局 presetPlan）。
+- **测试**：新增 `test/v29-session-plan.mjs`（投影折叠：apply/clear/外事件/坏载荷；客户端标签：会话覆盖优先、清除回落全局）；`test/v03-offline.mjs` 投影数 2→3。
+- **生效手段**：`src/` + `lib/client.js` 同时改动——需**重启宿主**并**硬刷新浏览器**。
+
+## v0.27.2（2026-11-17）：`cyberneticsSessionPlan` 会话方案 projection（`use <id>` 后横幅显示会话覆盖）
+
+**目标**：让 UI 能显示会话级 `use` 覆盖。`/cybernetics use <id>`（v0.25.5）把覆盖写进 `src/sessionRoles.ts` 的进程内存 store，宿主外的浏览器侧不可见——横幅「控制模式」第三段一直回退到全局 `presetPlan`，会话级切换不可见。
+
+**实现**（仿 `src/sessionMode.ts` 的 projection 面模式）：
+- **新 projection** `cyberneticsSessionPlan`（`src/sessionRoles.ts` 的 `cyberneticsSessionPlanProjection()`）：注册于 `ctx.sessionProjections`，折叠 `plugin:cybernetics/roles` 整值记录（`{ override: … | null }`，last-write-wins；垃圾负载自愈为 null；无关事件保持状态引用）。
+- **写入点**（`src/index.ts`，均为 display-only，try/catch 包裹，绝不影响指令本身）：`use <id>` 应用 → 记录 override；`use off` → 整值 null 写（回退全局方案）；`use auto` 第二跳落定 → 镜像 store 当前值。
+- **前端消费**（`lib/client.js`）：会话头 inject 通过 `projections.faceOf('cyberneticsSessionPlan')` 订阅该面，`sessionPlanLabel()` 优先取覆盖 label（渲染为 `「{plan}（会话覆盖）」`，locale 键 `mode.plan.session`），无覆盖返回 null 回退全局 `resolvePlanName`。老宿主 / 老插件版本双向兼容（face 缺失即回退）。
+- **职责边界**：projection 只服务显示与会话日志回放；轮次分派读点仍读内存 store（同一指令先写 store 再追加记录），保持 v0.25.5 的「会话级、零 settings 写入」语义。
+- **测试**：`test/v29-session-plan.mjs`（折叠语义 + client label 解析）；`test/v03-offline.mjs` §17 projection 计数 2 → 3 并补第三 projection 的最小形态断言（key/init/折叠/clear/wire）。
+- **生效手段**：`src/` 改动需宿主重载；`lib/client.js` 改动需重启宿主并刷新浏览器。
+- **交接项（UI 侧）**：本仓库已交付 projection + 客户端消费逻辑（`lib/client.js` 的会话头 inject 已接线）；若宿主端/better-sidebar 侧另有独立横幅渲染，需其自行接入 `faceOf('cyberneticsSessionPlan')` 面并按 `override.label` 显示徽标——不在本仓库范围内。
+
+## v0.27.1（2026-11-17）：`/cybernetics use` 弹层「取消 → 重开」修复（用户报告：取消列表后再次 use / 整个指令输入无响应）
+
+**报告**：调用一次 `use` 可正确弹出方案列表；未选择、直接取消（Escape / 点击外部）后，后续再调用 `use`（乃至整个指令输入）无响应。
+
+**取证结论（宿主源码为只读参考，`@deepseek-ai/dsh-client-ui-commands/lib/client.js`）**：
+- 宿主 `PopupSelectController` 自身的 dismiss/reopen 循环是干净的——`dismiss()`（约 L1212）清 `binding=null` + `state.set(CLOSED)`，重开 `open()`（约 L1020）换新 binding；用**真实宿主控制器类**离线驱动「开 → 取消 → 重开 → 选择」全部通过（本版新增 test/v29 用真实类复现验证）。
+- 弹层生命周期里**插件自有**的四个危险点才是修复对象（均在 `lib/client.js`）：
+
+- **① 回执开弹层改为微任务延迟（根因级修复）**：`command/executed` 监听器是在宿主指令提交事务**内部**同步触发的（`CommandUiRuntime.execute → notifyExecuted → 监听器 → controller.open`）——旧实现在该窗口内同步发布 overlay 状态并抓走搜索框焦点，与输入机的 submitting/adjudicating 相位交错，正是「取消后整个指令输入卡死」一类楔死态的来源。`openPlanPicker` 现以 `queueMicrotask` 延迟到事务结算后，弹层与原生 bare-enter 装饰路径一样开进空闲的输入机。
+- **② 重开前复位驻留控制器（cancel-未复位修复）**：弹层控制器是宿主按会话驻留的对象；被打断的 settle / 会话 scope 销毁竞态可能留下 `open:true` 的陈旧快照，旧实现直接在其上再开。`resetPickerFor` 在每次 `openPlanPicker` 前检测 `state.getSnapshot().open === true` 即 `dismiss()` 复位——保证每次开弹层都从与用户取消后相同的状态出发。
+- **③ duplicate decoration 异常收容**：模块重复 apply 到存活的 commandUi 服务实例时，`decorate()` 抛 "duplicate decoration"（宿主同步 throw），旧实现会让整个 inject 回调中止——popupFor 包装与回执监听器都不再安装，而已死的旧监听器仍在空转，表现为「指令输入无响应」。现以 try/catch 收容（重复只可能是等价注册已存活，保留旧注册严格更安全）。
+- **④ options 快照异常降级**：`settingsForm.getSnapshot()` 抛错曾导致整个 options fetch 失败（弹层进 failed 态），现降级为仅内置方案（与 customPresets 坏 JSON 同一契约）。
+
+- **测试**：新增 `test/v29-use-popup-cancel.mjs`（5 节，使用**真实宿主 PopupSelectController**：开→Escape 取消→回执重开→选择；楔死驻留控制器复位；duplicate decorate 收容；options 异常降级；提交中取消后结算权失效且重开干净）。`test/v24-use-popup.mjs` (d4)/(d4b) 适配微任务延迟开弹层。全量离线套件通过（`test/v03-offline.mjs` 的 `3 !== 2` 失败为**工作区既有 v0.28.0 WIP**（`src/index.ts` 新增第三个 projection `cyberneticsSessionPlan`）所致，与本变更无关——v03 只加载 `src/`，不加载 `lib/client.js`）。
+- **生效手段**：`lib/client.js` 改动需**重启宿主**（客户端模块图在宿主启动时构建）并**刷新浏览器**；仅刷新页面不够。
+- **版本**：`package.json` 0.27.0 → 0.27.1。
+
 ## v0.27.0（2026-11-14）：revise 审计的 `source` 消息引用锚点（message-reference Phase 1 全量，仅插件侧）
 
 **目标**：让 goal 修订可结构化反查到"它源自会话日志的哪条消息"（设计稿 [message-reference-design.md](message-reference-design.md)；上游不动，插件范围内可做的全做）。
