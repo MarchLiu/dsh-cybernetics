@@ -22,12 +22,13 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdir, readFile, rename, writeFile, appendFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import z from '@deepseek-ai/schemastery'
 import {
-  STATE_DIR, createGoal, decideAbort, extractRevisionSource, foldRound, normalizeRevisionSource, parseAgentModelSpec, runRound, sanitizeReasoningEffort, startRound, supersedeGoal, writeRevisionLog,
+  STATE_DIR, createGoal, decideAbort, extractRevisionSource, foldRound, normalizeRevisionSource, parseAgentModelSpec, roundLogPath, runRound, sanitizeReasoningEffort, startRound, supersedeGoal, writeRevisionLog,
 } from './controller.ts'
 import type {
   AgentsModelAudit, ControllerConfig, ControllerDecision, LoopState, ResumableReason, RoundResult, RolesConfig,
@@ -2346,6 +2347,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
           round: { type: 'number' },
           decision: { type: 'object' },
           result: { type: 'object' },
+          roundFile: { type: 'object' },
         },
       },
       render: (_args: unknown, value: any) => {
@@ -2381,7 +2383,14 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         const line = d?.action === 'continue'
           ? `goal ${value.goalId} 第 ${value.round} 轮完成，继续：${d.subgoal}`
           : `goal ${value.goalId} 第 ${value.round} 轮完成，暂停（${d?.reason}）：${d?.note}`
-        return [{ type: 'text', text: line }]
+        // v0.31: sync-round results must be actionable — name the round record
+        // file and quote the task report summary instead of a bare status line.
+        const rf = value.roundFile as { path?: string; reportSummary?: string } | undefined
+        const extras = [
+          rf?.path ? `完整轮次 JSON：${rf.path}${rf.reportSummary ? '（可直接读取）' : ''}` : '',
+          rf?.reportSummary ? `task report 摘要：${rf.reportSummary}` : '',
+        ].filter(Boolean)
+        return [{ type: 'text', text: extras.length ? `${line}\n${extras.join('\n')}` : line }]
       },
     },
     async execute(args: {
@@ -2719,6 +2728,27 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       // classification input; the value is identical.)
 
       /**
+       * v0.31 round-record pointer: every folded round leaves its full JSON at
+       * `.cybernetics/round-<goalId>-<N>.json` (writeRoundLog inside foldRound
+       * keys on the HANDLE round number, not the script-echoed result.round),
+       * yet the rendered tool result used to be a bare one-line decision. This
+       * helper builds the additive `roundFile` field — absolute record path +
+       * trimmed task report summary — shared by the sync round return and the
+       * collect fold, so the session agent can report or read the full record
+       * without guessing. `round` here MUST be the handle round actually
+       * written to disk.
+       */
+      const roundFileOf = (target: LoopState, round: number, result: RoundResult): { roundFile: { path: string; reportSummary?: string } } => {
+        const summary = ((result.report as { summary?: string } | undefined)?.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 600)
+        return {
+          roundFile: {
+            path: roundLogPath(root, target.goalId, round),
+            ...(summary ? { reportSummary: summary } : {}),
+          },
+        }
+      }
+
+      /**
        * Start one round on the goal's chosen substrate. Ephemeral (default) is
        * the v0.5 workflow run; persistent uses an Agent Teams teammate that
        * survives across rounds. Both return the same run-like handle, so the
@@ -2977,7 +3007,22 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       // --- collect ------------------------------------------------------------
       if (action === 'collect') {
         const h = running.get(loop.goalId!)
-        if (!h) throw new Error(`cybernetics: goal "${loop.goalId}" has no background round to collect`)
+        if (!h) {
+          // v0.31 actionable misuse error: a sync `action: "round"` never enters
+          // the background running map — its full result is already in the
+          // round call's own return value, and the round record is on disk.
+          // Point the caller at both instead of a bare throw.
+          const latest = roundLogPath(root, loop.goalId, loop.round ?? 0)
+          const latestHint = loop.round && existsSync(latest)
+            ? `\n该 goal 第 ${loop.round} 轮的完整 JSON 记录在：${latest}（读取它即可拿到 task report）`
+            : loop.round
+              ? `\n该 goal 最近一轮的记录文件未找到（预期位置：${latest}）。`
+              : ''
+          throw new Error(
+            `cybernetics: goal "${loop.goalId}" has no background round to collect — collect 只配对 action="start" 启动的后台轮` +
+            `；同步 action="round" 是阻塞路径，结果已在它自己的工具返回值里。${latestHint}`,
+          )
+        }
         if (!h.settled || h.folding) return { goalId: loop.goalId, round: h.round, pending: true }
         const { result, decision } = await foldRound(h.root, h.round, h.settled, h.loop, h.config)
         // v0.21: mirror the latest round's per-role model audit onto the board
@@ -2996,7 +3041,10 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         await disposeOnce(h)
         // Round settlement decision applied — republish (round / status / subgoal).
         await publishBoard()
-        return { goalId: loop.goalId, round: h.round, decision, result }
+        // v0.31: same round-record pointer as the sync path — a folded
+        // background round is exactly where the session agent needs the report
+        // summary + on-disk record to continue the dialogue.
+        return { goalId: loop.goalId, round: h.round, decision, result, ...roundFileOf(h.loop, h.round, result) }
       }
 
       // --- round / start ------------------------------------------------------
@@ -3039,7 +3087,18 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       }
       // Round settlement decision applied — republish (round / status / subgoal).
       await publishBoard()
-      return { goalId: loop.goalId, round: result.round, decision, result, ...briefWarning(loop) }
+      // v0.31 collaboration smoothness: the sync path's full round JSON lives on
+      // disk but the one-line render used to hide it — surface the record path
+      // and the task report summary so the session agent can report or read it
+      // directly. Pure additive fields; round/start/collect semantics unchanged.
+      return {
+        goalId: loop.goalId,
+        round: result.round,
+        decision,
+        result,
+        ...roundFileOf(loop, handle.round, result),
+        ...briefWarning(loop),
+      }
     },
   })
 

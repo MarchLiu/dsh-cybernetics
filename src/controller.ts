@@ -485,14 +485,23 @@ export function mergeAgentAudit(
   return base
 }
 
+/**
+ * Absolute path of one round's JSON record (`.cybernetics/round-<slug>-<round>.json`).
+ * Exported so the tool result (sync round) and the actionable collect error can
+ * point the session agent at the full record without duplicating the slug rule.
+ */
+export function roundLogPath(root: string, goalId: string | undefined, round: number): string {
+  const slug = (goalId ?? 'goal').replace(/[^a-zA-Z0-9._-]/g, '_')
+  return join(root, STATE_DIR, `round-${slug}-${round}.json`)
+}
+
 /** Append one round's structured result to the per-workspace audit log. */
 async function writeRoundLog(root: string, goalId: string | undefined, round: number, result: unknown): Promise<void> {
   await mkdir(join(root, STATE_DIR), { recursive: true })
   // Multi-goal: several goals share the workspace log dir, and each numbers
   // its rounds from 1 — without the goalId in the name, concurrent goals
   // overwrite each other's audit trail (found in the v0.3 live test).
-  const slug = (goalId ?? 'goal').replace(/[^a-zA-Z0-9._-]/g, '_')
-  await writeFile(join(root, STATE_DIR, `round-${slug}-${round}.json`), JSON.stringify(result, null, 2))
+  await writeFile(roundLogPath(root, goalId, round), JSON.stringify(result, null, 2))
 }
 
 /**
