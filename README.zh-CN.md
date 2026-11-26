@@ -212,12 +212,29 @@ pnpm install
 - 服务端：`src/index.ts`（`cybernetics` 工具 + 隐式触发提示段）+ `src/controller.ts`（轮间状态机）+ `src/executor.ts`（执行者适配层）；
 - 客户端：`lib/client.js`（「目标 / 控制」页签 + 插件页配置卡片），**改动后需重启宿主**（客户端模块图在宿主启动时构建）并刷新浏览器；`src/` 改动需宿主重载；`workflows/round.js` 改动热生效。
 
+### 运行离线测试
+
+`test/*.mjs` 下的每个回归探针都是独立的自断言 Node 脚本，但宿主依赖链（`dsh-llm` → `dsh-workflow`）会引入 `@deepseek-ai/dsh-error`——运行中的 profile 不会把这个包带进本仓库的依赖树，裸跑测试会在模块解析阶段直接失败：
+
+```bash
+node test/v03-offline.mjs        # 失败：Cannot find package '@deepseek-ai/dsh-error'
+```
+
+改为经由仓库自带的 resolve shim 运行——它把 `@deepseek-ai/dsh-error` 说明符重定向到 `test/shims/dsh-error-stub.mjs`，一个构造签名兼容的最小 stub（`new HarnessError(message, code, { cause })`）：
+
+```bash
+node --import ./test/shims/register.mjs test/v03-offline.mjs
+node --import ./test/shims/register.mjs test/v302-model-catalog-refresh.mjs
+```
+
+shim 仅为测试基础设施：不随插件运行时发布，不影响生产环境的 import。会 spawn 子 Node 进程的探针（如 `test/v03-offline.mjs`）会自行把同样的 `--import` 传播进子进程。
+
 ### 插件页配置
 
 Web 编辑器「插件」页的本插件卡片上直接配置——v0.8.1 起卡片自身渲染全部 volatile 字段（字段说明见 `Config` schema 的 description）：
 
 - **全目标模式**（`allGoalsMode`，volatile）：开关，保存即时生效，提示段即时重挂；
-- **task/verify/triage agent 模型**（`taskAgentModel` / `verifyAgentModel` / `triageAgentModel`，volatile）：下拉加持的文本框——从实时系统模型列表选择（显示 `providerName · provider/model`）或手工输入「provider/model」/裸模型名，回车或移开焦点即保存，留空继承 session agent（triage = 收敛决策角色，仅 full 轮启用）。配置值不在实时模型列表中时显示不可用警告（运行时回退到 session agent 模型）并附一键清除；
+- **task/verify/triage agent 模型**（`taskAgentModel` / `verifyAgentModel` / `triageAgentModel`，volatile）：下拉加持的文本框——从实时系统模型列表选择（显示 `providerName · provider/model`）或手工输入「provider/model」/裸模型名，回车或移开焦点即保存，留空继承 session agent（triage = 收敛决策角色，仅 full 轮启用）。配置值不在实时模型列表中时显示不可用警告（运行时回退到 session agent 模型）并附一键清除。**目录按需刷新（v0.30.2）**：每次进入本插件配置页（卡片挂载）、点开模型输入框（2 秒节流）以及宿主目录变更事件（`llm/adapters-updated` / `llm/models-updated` / `settings/document-updated` / credentials 更新 / 连接重置）都会重新向宿主拉取目录——在 DSH 模型设置里新增模型后，回到本页即可见，无需重启 DSH、无需刷新浏览器；已配置的值永不因刷新被清掉，刷新失败时沿用上次目录并在 Task 分组下给出轻量提示；
 - **递归深度 / 并行上限**（`roundsPerSubgoal` 整数 ≥1 / `maxConcurrentRounds` 整数 ≥0，volatile）：数字框，回车或失焦保存，留空恢复默认（`unset` 写入）；
 - **roles 高级配置**（`roles`，非 volatile）：profile 配置 yaml 直接维护——见下方小节；
 - **硬控制门**（`hardGate`，v0.8.10 起 volatile）：卡片布尔开关——装配期从顶层 agent 摘除写/执行工具，所有变更经 goal 循环完成；保存即时生效（门禁监听热装卸），无需重启；

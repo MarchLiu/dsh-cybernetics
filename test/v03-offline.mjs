@@ -1815,7 +1815,13 @@ console.log(JSON.stringify({
 }))
 `, 'utf8')
 
-    const child = spawnSync(process.execPath, [script, ws, projectionPath, HOST_ENTRY, HOST_COPY], {
+    // The probe child re-resolves the host's dsh-session copy, whose import
+    // chain (dsh-llm) needs `@deepseek-ai/dsh-error` — absent from the running
+    // profile on this machine. Propagate the repo-local resolve shim into the
+    // child the same way the parent process receives it (`--import`), so the
+    // probe tests the copy-resolution logic instead of the environment gap.
+    const shimUrl = new URL('./shims/register.mjs', import.meta.url).href
+    const child = spawnSync(process.execPath, ['--import', shimUrl, script, ws, projectionPath, HOST_ENTRY, HOST_COPY], {
       cwd: ws,
       encoding: 'utf8',
       timeout: 90_000,

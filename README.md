@@ -212,12 +212,29 @@ After installation:
 - Server side: `src/index.ts` (the `cybernetics` tool + implicit trigger prompt segments) + `src/controller.ts` (inter-round state machine) + `src/executor.ts` (executor adapter layer);
 - Client side: `lib/client.js` (the "Goals / Control" tabs + plugin-page config card), **requires a host restart after changes** (the client module graph is built at host startup) plus a browser refresh; `src/` changes require a host reload; changes to `workflows/round.js` take effect hot.
 
+### Running the offline tests
+
+Every regression probe under `test/*.mjs` is a plain, self-asserting Node script, but the host import chain (`dsh-llm` → `dsh-workflow`) pulls in `@deepseek-ai/dsh-error` — a package the running profile does not ship into this repo's dependency tree. Running a test bare therefore fails at module resolution:
+
+```bash
+node test/v03-offline.mjs        # fails: Cannot find package '@deepseek-ai/dsh-error'
+```
+
+Run the tests through the repo-local resolve shim instead — it redirects the `@deepseek-ai/dsh-error` specifier to `test/shims/dsh-error-stub.mjs`, a minimal constructor-compatible stub (`new HarnessError(message, code, { cause })`):
+
+```bash
+node --import ./test/shims/register.mjs test/v03-offline.mjs
+node --import ./test/shims/register.mjs test/v302-model-catalog-refresh.mjs
+```
+
+The shim is test-only infrastructure: it never ships in the plugin runtime and does not affect production imports. Probes that spawn child Node processes (e.g. `test/v03-offline.mjs`) propagate the same `--import` into the child themselves.
+
 ### Plugin-page configuration
 
 Configure directly on this plugin's card on the Web editor's "Plugins" page — since v0.8.1 the card itself renders every volatile field (field descriptions in the `Config` schema):
 
 - **All-goals mode** (`allGoalsMode`, volatile): toggle, takes effect immediately on save, prompt segments remount instantly;
-- **task/verify/triage agent models** (`taskAgentModel` / `verifyAgentModel` / `triageAgentModel`, volatile): dropdown-backed text fields — pick from the live system model list (shown as `providerName · provider/model`) or type "provider/model" / a bare model name; Enter or blur saves, empty inherits from the session agent (triage = the convergence-decision role, full rounds only). A configured value missing from the live model list shows an unavailable warning (runtime falls back to the session agent model) with a one-click Clear;
+- **task/verify/triage agent models** (`taskAgentModel` / `verifyAgentModel` / `triageAgentModel`, volatile): dropdown-backed text fields — pick from the live system model list (shown as `providerName · provider/model`) or type "provider/model" / a bare model name; Enter or blur saves, empty inherits from the session agent (triage = the convergence-decision role, full rounds only). A configured value missing from the live model list shows an unavailable warning (runtime falls back to the session agent model) with a one-click Clear. **Directory refresh (v0.30.2)**: the list is re-fetched from the host on every visit to this plugin's settings page (card mount), on model-field focus (throttled to 2 s) and on host catalog events (`llm/adapters-updated` / `llm/models-updated` / `settings/document-updated` / credential updates / connection reset) — a model added on the DSH Models settings page shows up the next time you open this page, with no DSH restart and no browser reload; configured values are never cleared by a refresh, a failed refresh keeps serving the last known list with a light notice under the Task group;
 - **Recursion depth / parallel cap** (`roundsPerSubgoal` integer ≥1 / `maxConcurrentRounds` integer ≥0, volatile): number fields, Enter or blur saves, blank restores the default (an `unset` write);
 - **Hard gate** (`hardGate`, volatile since v0.8.10): a boolean toggle on the card — strips write/execution tools from the top-level agent at assembly and routes every change through the goal loop; takes effect immediately on save (gate listeners hot-installed/disposed), no restart needed;
 - **Smart agent model selection** (`smartAgentModelSelection`, volatile since v0.16): a boolean toggle on the card — each round start auto-picks a model per role (task/verify/triage) from the live model catalog by task shape (light models for trivial work, the top tier for hard work); explicitly configured role models always win, and unresolvable picks keep inheriting the session agent with the reason audited; takes effect on the next goal round — see the classification rule table in "Features → Smart agent model selection";
