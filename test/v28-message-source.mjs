@@ -111,7 +111,7 @@ const drain = async () => { for (let i = 0; i < 20; i++) await new Promise((r) =
 // --- 2. revise with a reference: source lands in the audit JSONL ----------------
 {
   const { tool, parent, engine, root } = await makeTool()
-  const started = await tool.execute({ action: 'start', title: '引用锚点', brief: 'b' }, { agent: parent, signal: undefined })
+  const started = await tool.execute({ action: 'start', title: '引用锚点', brief: 'b', executor: 'ephemeral' }, { agent: parent, signal: undefined })
   const reason = '用户引用 dsh-session:c2Vzc2lvbi0x#seq=42-57 后要求收紧验收口径'
   const revised = await tool.execute({ action: 'revise', goalId: started.goalId, reason }, { agent: parent, signal: undefined })
   assert.equal(revised.revised, true, '2a revise succeeded')
@@ -133,7 +133,7 @@ const drain = async () => { for (let i = 0; i < 20; i++) await new Promise((r) =
 // --- 3. revise without a reference: no source key (backward compat) -------------
 {
   const { tool, parent, engine, root } = await makeTool()
-  const started = await tool.execute({ action: 'start', title: '无引用', brief: 'b' }, { agent: parent, signal: undefined })
+  const started = await tool.execute({ action: 'start', title: '无引用', brief: 'b', executor: 'ephemeral' }, { agent: parent, signal: undefined })
   const revised = await tool.execute({ action: 'revise', goalId: started.goalId, reason: '目标本身被校准' }, { agent: parent, signal: undefined })
   assert.equal(revised.source, undefined, '3a no reference: no source in the result')
   await drain()
@@ -145,7 +145,7 @@ const drain = async () => { for (let i = 0; i < 20; i++) await new Promise((r) =
 // --- 4. grep-back path: find the goal from (sessionId, seq) ----------------------
 {
   const { tool, parent, engine, root } = await makeTool()
-  const started = await tool.execute({ action: 'start', title: '反查', brief: 'b' }, { agent: parent, signal: undefined })
+  const started = await tool.execute({ action: 'start', title: '反查', brief: 'b', executor: 'ephemeral' }, { agent: parent, signal: undefined })
   await tool.execute(
     { action: 'revise', goalId: started.goalId, reason: '源于 dsh-session:Zm9v#seq=7 的新要求' },
     { agent: parent, signal: undefined },
@@ -167,7 +167,7 @@ const drain = async () => { for (let i = 0; i < 20; i++) await new Promise((r) =
 // --- 5. explicit source arg wins; anchor lands on the board + list + GUI view ---
 {
   const { tool, parent, engine, root } = await makeTool()
-  const started = await tool.execute({ action: 'start', title: '显式锚点', brief: 'b' }, { agent: parent, signal: undefined })
+  const started = await tool.execute({ action: 'start', title: '显式锚点', brief: 'b', executor: 'ephemeral' }, { agent: parent, signal: undefined })
   // Explicit source + a reason that also embeds a DIFFERENT reference: the
   // explicit arg must win.
   const revised = await tool.execute(
@@ -207,7 +207,7 @@ const drain = async () => { for (let i = 0; i < 20; i++) await new Promise((r) =
 // --- 6. board snapshot round-trip: anchor survives a host restart ----------------
 {
   const { tool, parent, engine, root } = await makeTool()
-  const started = await tool.execute({ action: 'start', title: '重启往返', brief: 'b' }, { agent: parent, signal: undefined })
+  const started = await tool.execute({ action: 'start', title: '重启往返', brief: 'b', executor: 'ephemeral' }, { agent: parent, signal: undefined })
   const revised = await tool.execute(
     { action: 'revise', goalId: started.goalId, reason: '按 dsh-session:persist#seq=9 收紧', source: { sessionId: 'persist', fromSeq: 9, capturedAt: 1700000000000 } },
     { agent: parent, signal: undefined },

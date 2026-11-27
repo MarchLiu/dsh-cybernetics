@@ -84,7 +84,29 @@ goal 一经存在不再原地修改。`revise` 是唯一的改目标动词（必
 
 ### 持久执行者（persistent executor）
 
-`executor: 'ephemeral' | 'persistent'`，与 depth 正交。persistent 用 Agent Teams 的持久 teammate 执行 task 工作：首轮 `spawnTeammate(context:'fresh')` 投生，后续轮只投递**委托书修订**（新增约束/验收标准变化/范围收窄，禁止开放式对话）；full 轮中 teammate 报告直接作为 task 报告，verify/triage 仍以临时 agent 独立运行——验证不继承任务叙述。软集成 Agent Teams（无注入反射 + 异常安全探测），取不到即回退 ephemeral。goal 板持久化到 `<workspace>/.cybernetics/board-<sessionId>.json`，宿主重启后自动 rehydrate，「目标」页签不清空。
+`executor: 'ephemeral' | 'persistent' | 'direct'`（v0.35 起三值齐全，缺省 `direct`），与 depth 正交。persistent 用 Agent Teams 的持久 teammate 执行 task 工作：首轮 `spawnTeammate(context:'fresh')` 投生，后续轮只投递**委托书修订**（新增约束/验收标准变化/范围收窄，禁止开放式对话）；full 轮中 teammate 报告直接作为 task 报告，verify/triage 仍以临时 agent 独立运行——验证不继承任务叙述。软集成 Agent Teams（无注入反射 + 异常安全探测），取不到即回退 ephemeral。goal 板持久化到 `<workspace>/.cybernetics/board-<sessionId>.json`，宿主重启后自动 rehydrate，「目标」页签不清空。
+
+### 直接执行者（direct executor，v0.33 引入；v0.35 起为默认基质）
+
+`executor: 'direct'` 在宿主侧经 `ctx.subagents.startActivation`（`src/direct-executor.ts`）直接编排 task → verify → triage，不再把 `workflows/round.js` 放进 workflow VM 运行。动机：workflow `agent()` 的选项白名单会静默丢弃 `reasoningEffort`/`maxTokens`/`agentPreset`，只有 direct 路径能把完整角色规格原生透传给宿主。行为契约：
+
+- **v0.35 起为默认**：未配置 executor 的 goal 走 direct 基质——轮次记录（`.cybernetics/round-*.json` 的 `executor` 字段）、goal 板 `list` 输出与页签小标签都把未设置解析为 `direct`。workflow 路径原样保留为**显式逃生通道**：传 `executor: 'ephemeral'` 即回到 v0.5 workflow 脚本（两条路径不会漂移，见下条）。`revise` 后继照旧继承旧 goal 的值。direct seam 出问题时（宿主升级漂移、后端变化），用 `executor: 'ephemeral'` 重跑该 goal 排障，或让用户直接关闭 cybernetics 模式——执行者绝不静默降级。
+- **与 ephemeral 轮语义一致**：同 prompt、同输出 schema（抽到 `src/round-prompts.ts` 作为唯一权威纯数据——`test/v33-direct-executor.mjs` 在 VM harness 里跑 round.js 并断言字节级一致，两条路径无法漂移）、同调用级回退语义（availability-error / null-result，回退 session 模型重试一次——唯一有意的 v0.35 分歧：重试本身遇到终态 engine-capability/invalid-effort 失败时 loud 上抛 `DirectRoundTerminalError`，不再吞成 null）、同 `fallbacks`/`agents`/`smartSelection` 轮记录形状。`controller.foldRound` 无改动消费。
+- **能力缺失 loud 失败，绝不静默降级**：轮启动前的 preflight 探针（`probeDirectCapabilities`）先查后端能力——缺 `outputSchema`/`agentOptions`/`agentPreset` 能力时启动即报错（指名缺失能力与 `executor "ephemeral"` 出路）。workflow 路径的静默丢参失败模式在这里结构性不存在。
+- **更丰富的失败可观测性（v0.34 错误分类重写）**：结构化 `error.code` 链（含 RemoteError `details.reason`、嵌套 `cause`、`AggregateError.errors[]`）与结算 `stopReason` 先于消息正则定类；三个码集由 `test/v34-direct-errors.mjs` 逐项 pin。engine-capability / invalid-effort 为终态 loud 失败（绝不通过丢弃所请求的能力/档位来重试）；availability / null-result 可用 session 模型重试一次；cancelled 永不回退。
+- **轮级看门狗**：`directRoundTimeoutMs`（设置字段，缺省 0 = 不启用）为每轮 direct 轮挂墙钟定时器；到期后在跑 activation 结算 `aborted`、不再启动后续子代理，本轮折叠为指名该配置项的 `failed` 值。推荐起点：`full` 轮 30 分钟、`quick` 轮 10 分钟。
+- **委派深度上限**：`roles.<role>.maxDepth`（v0.34，仅 direct）经 `startActivation.maxDepth` 透传；需要后端 `depthLimit` 能力（缺失即 preflight loud 失败）。
+- **诚实的限制**：没有 workflow/phase、workflow/agent-start|end 进度事件流（goal-agent 追踪逐个显式记录子代理代替）；没有引擎级 `maxTotalAgents` 闸门（一轮最多 3 个串行子代理，结构性低于任何闸门）；seam 是宿主内部服务方法，签名可能随宿主升级漂移（loud preflight 探针 + 离线测试缓解；升级后重跑 `test/v32`/`v33`）。`maxTokens`/`agentPreset` 角色字段仅 direct 支持——ephemeral 路径按未知键忽略。
+- **状态**：已过真机验证（宿主冒烟轮 + 集成影响分析，2026-11），离线 pin 于 `test/v32-direct-probe.mjs` / `test/v33-direct-executor.mjs` / `test/v34-direct-errors.mjs`。宿主轮中崩溃有诚实处理：重灌时把残留 `running` 行标记 `paused` 并附重启说明（v0.34 crash guard）；阻塞轮路径也写入 running map，重入/修订/中止守卫对它同样生效（v0.35）。
+
+### 耐久性与热重载僵尸实例守卫（v0.36/v0.37）
+
+后台轮在 `<workspace>/.cybernetics/` 下遵守一套小型耐久契约：
+
+- **启动 journal（v0.36）**：每个后台轮在内存句柄安装后立即写 `round-<goalId>-<N>.journal.json`（goal/轮次/subgoal/截断委托书/启动角色/会话/模块实例身份）。正常折叠先写正式 `round-<goalId>-<N>.json` 记录、再退休 journal，记录携带 `journalArchived: true`。若轮在飞时插件热重载或宿主重启，板子重灌不再留下永久假 `running`：goal 被诚实标记为 `paused` + `interrupted`，note 与指名错误的 `collect` 都给出幸存 journal 路径；被中断轮次号同时退役，重开从 N+1 开始，绝不覆盖遗留 journal（作为审计残骸保留）。已有同轮记录的 journal、或目标已经恢复越过其轮次的 journal，都只按残骸处理，不再重复报告中断。
+- **活动实例认领（v0.37）**：每个 workspace 只有一个插件模块实例认领 `.cybernetics/active-instance.json`（临时文件 + rename 原子替换；校验 version/token/epoch，并携带 pid/claimedAt 诊断信息）。首次工具执行会先等待认领完成，再做重灌与板面发布；消息活动也会机会性认领。进程全局的按 root 互斥锁把同宿主进程内多个模块实例的 read-before-write 认领串行化，避免首次认领交错让旧实例因最后落盘而倒置获胜。同进程热重载用进程内 incarnation 计数（`instanceSeq`，同毫秒重载也不会颠倒）排序，跨进程/重启用模块出生 epoch；无法排序的同 epoch 外来认领保守地保留既有 owner。认领缺失、损坏或不可写一律 fail-open，与 journal/快照的耐久契约一致——可观测性降级绝不能冻结健康单实例。
+- **僵尸围栏**：热重载可能让旧模块实例的结算 continuation 继续存活，而新实例已经重灌并重开同一轮。一旦认领文件证明更新实例拥有 workspace，旧实例即为僵尸：不能写 round 记录、不能删 salvage journal、不能覆盖 board 快照/投影、不能追加 revision 审计、不能启动并行 N+1 轮。僵尸上的 `collect` 或阻塞轮折叠仍计算内存决策，但不产生任何持久写；用户驱动的僵尸 `start`/`revise` 被硬拒绝。通知本身只写内存/会话通道，因此仍允许发出一次 collect 提醒——新实例的 interrupted/journal 错误会解释真相。
+- **刻意保留的限制**：这是一道热重载围栏，不是分布式锁。若僵尸在新实例尚无任何机会认领 workspace 前（首次工具执行或消息活动之前）就结算，证据边界之外仍可能存在先天性窄窗口。多进程共享同一 workspace 选择 fail-closed 而非高可用：若拥有认领的新进程异常退出，旧幸存者仍会被抑制，因为认领文件无法证明新实例的在飞工作已经结束；不要让独立 DSH 宿主共享同一 workspace，确需手工删除 `active-instance.json` 前必须先确认其它实例均已退出。
 
 ### 多 goal 板与「目标 / 控制」客户端页签
 

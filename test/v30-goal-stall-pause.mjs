@@ -84,7 +84,7 @@ function harness({ noticePolicy = 'insert', goalView } = {}) {
 
 /** Create one board goal through the tool and return its id. */
 async function createGoal(tool, agent, title = '验证横幅', objective = '重启宿主 + 硬刷新浏览器后确认横幅显示会话方案') {
-  const res = await tool.execute({ action: 'start', title, brief: objective }, { agent })
+  const res = await tool.execute({ action: 'start', title, brief: objective, executor: 'ephemeral' }, { agent })
   return res.goalId
 }
 
@@ -137,7 +137,7 @@ async function createGoal(tool, agent, title = '验证横幅', objective = '重�
   const h = harness({ goalView })
   // No title/goalId: the legacy path ADOPTS the active host goal (this is the
   // field shape — the looping goal never entered the cybernetics board).
-  const started = h.tool.execute({ action: 'round' }, { agent: h.agent })
+  const started = h.tool.execute({ action: 'round', executor: 'ephemeral' }, { agent: h.agent })
   await settleMicrotasks()
   h.engine.runs.at(-1).settle(HUMAN_ROUND(1, '选择部署窗口'))
   const round = await started
@@ -201,7 +201,7 @@ async function createGoal(tool, agent, title = '验证横幅', objective = '重�
   const root = await mkdtemp(join(tmpdir(), 'cyb-v30-active-'))
   const goalView = { value: { id: 'goal-host-5', revision: 1, phase: 'active', objective: '后台轮仍在跑' }, root }
   const h = harness({ goalView })
-  await h.tool.execute({ action: 'start' }, { agent: h.agent }) // background round in flight
+  await h.tool.execute({ action: 'start', executor: 'ephemeral' }, { agent: h.agent }) // background round in flight
   const message = { id: 'gr-e', role: 'user', source: { kind: 'goal', goalId: 'goal-host-5' } }
   h.agent.inbox.nextTurn = [message]
   h.listener.fn({ agent: h.agent, message })

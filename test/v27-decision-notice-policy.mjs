@@ -131,7 +131,7 @@ async function runDecisionPath({ status = 'idle', settleWith, rounds = 1, notice
     sessionProjections: { register: () => () => {} },
   }, { noticePolicy })
   const tool = tools[0]
-  await tool.execute({ action: 'start', title: '分级通知', brief: 'b' }, { agent: parent, signal: undefined })
+  await tool.execute({ action: 'start', title: '分级通知', brief: 'b', executor: 'ephemeral' }, { agent: parent, signal: undefined })
   const drain = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 20)) }
   for (let i = 0; i < rounds; i++) {
     engine.runs[engine.runs.length - 1].settle({ stopReason: 'completed', value: settleWith(engine.runs.length) })
@@ -214,7 +214,7 @@ async function runDecisionPath({ status = 'idle', settleWith, rounds = 1, notice
     sessionProjections: { register: () => () => {} },
   }, { noticePolicy: 'decision' })
   const tool = tools[0]
-  const started = await tool.execute({ action: 'start', title: '守卫', brief: 'b' }, { agent: parent, signal: undefined })
+  const started = await tool.execute({ action: 'start', title: '守卫', brief: 'b', executor: 'ephemeral' }, { agent: parent, signal: undefined })
   await tool.execute({ action: 'cancel', goalId: started.goalId }, { agent: parent, signal: undefined })
   engine.runs[engine.runs.length - 1].settle({ stopReason: 'completed', value: MET_ROUND(1) })
   for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 20))

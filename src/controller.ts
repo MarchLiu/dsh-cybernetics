@@ -8,7 +8,8 @@
  * model's act (user calibrates through conversation).
  */
 
-import { readFile, writeFile, mkdir } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, rm, readdir, rename } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { WorkflowEngine } from '@deepseek-ai/dsh-workflow'
@@ -53,8 +54,8 @@ export interface RoundResult {
   failed?: string
   /** Call-level model fallbacks that occurred in this round (v0.8 audit). */
   fallbacks?: RoleFallback[]
-  /** Execution substrate used for this round (v0.6 audit). */
-  executor?: 'ephemeral' | 'persistent'
+  /** Execution substrate used for this round (v0.6 audit; v0.33 adds 'direct'). */
+  executor?: 'ephemeral' | 'persistent' | 'direct'
   /**
    * v0.16 smart-selection audit (only when `smartAgentModelSelection` was on
    * at launch): the round's task classification, input summary, catalog size
@@ -71,6 +72,12 @@ export interface RoundResult {
    * via `buildAgentAudit`, so the round record always carries the audit.
    */
   agents?: AgentsModelAudit
+  /**
+   * v0.36 durability audit: true when folding this round also removed the
+   * launch-time round journal (`.cybernetics/round-<goalId>-<N>.journal.json`).
+   * Absent on rounds that never had a journal (sync rounds, pre-v0.36 folds).
+   */
+  journalArchived?: boolean
 }
 
 /** LLM target overrides for one sub-agent role; workflow `agent()` opts subset. */
@@ -85,6 +92,27 @@ export interface RoleSpec {
    * default when a provider rejects the level.
    */
   reasoningEffort?: string
+  /**
+   * v0.33 (direct executor only): output-token ceiling passed through
+   * `startActivation`'s agentOptions. The workflow path cannot carry it (the
+   * agent() whitelist drops it), so an ephemeral round silently ignores the
+   * field — same as it always has for reasoningEffort before v0.15.
+   */
+  maxTokens?: number
+  /**
+   * v0.33 (direct executor only): independent agent-preset id (tool whitelist
+   * / persona isolation) passed through `startActivation`. Requires the
+   * backend's agentPreset capability; a missing capability fails the round
+   * LOUDLY at preflight, never silently drops the preset.
+   */
+  agentPreset?: string
+  /**
+   * v0.34 (direct executor only): absolute delegation-depth cap for the child,
+   * passed through `startActivation`'s `maxDepth` field. Requires the backend's
+   * depthLimit capability; a missing capability fails the round LOUDLY at
+   * preflight. The workflow path has no equivalent field.
+   */
+  maxDepth?: number
 }
 
 /**
@@ -137,6 +165,14 @@ export interface ControllerConfig {
   /** Per-role model/provider overrides handed to the round script. */
   roles?: RolesConfig
   /**
+   * v0.34 (direct executor only): round-level wall-clock timeout in
+   * milliseconds. When set (> 0), the round arms a timer at start; on expiry
+   * the round's AbortController fires (in-flight activations settle
+   * 'aborted') and the round folds to a pointed `failed` value naming the
+   * knob. 0/undefined (the default) = no timeout — the pre-v0.34 behavior.
+   */
+  roundTimeoutMs?: number
+  /**
    * v0.16: this round's smart-selection audit (present only when the
    * `smartAgentModelSelection` toggle was on and the selection ran). Passed
    * through to the round script as a workflow arg so the round record
@@ -159,7 +195,7 @@ export type ControllerDecision =
  * user's confirmation" park: the status is `met`, and the note records what
  * the human must confirm, so a goal found later explains itself.
  */
-export type ResumableReason = 'goal-questionable' | 'human-input' | 'round-cap' | 'failed' | 'no-goal' | 'met'
+export type ResumableReason = 'goal-questionable' | 'human-input' | 'round-cap' | 'failed' | 'no-goal' | 'met' | 'interrupted'
 
 /** One child agent a goal's rounds spawned (v0.14 goal-agent tracking). */
 export interface GoalAgentRecord {
@@ -193,8 +229,14 @@ export interface LoopState {
   brief?: string
   /** Round depth: 'quick' = task agent only (lightweight analysis); 'full' = task→verify→triage (default). */
   depth?: 'quick' | 'full'
-  /** Execution substrate: 'ephemeral' (workflow subagents, default) or 'persistent' (Agent Teams teammate). */
-  executor?: 'ephemeral' | 'persistent'
+  /**
+   * Execution substrate. v0.35: 'direct' (host-side startActivation
+   * orchestration) is the DEFAULT — an unset field resolves to 'direct' at
+   * every dispatch/audit/display point, so nothing needs to write the key for
+   * the common case. 'ephemeral' (workflow subagents) remains available as the
+   * explicit escape hatch; 'persistent' (Agent Teams teammate) is unchanged.
+   */
+  executor?: 'ephemeral' | 'persistent' | 'direct'
   /** Persistent teammate name, set on the first persistent round and reused afterwards. */
   memberName?: string
   /**
@@ -397,7 +439,13 @@ export interface GoalSeed {
   /** Goal this one was revised from (lineage link). */
   parentGoalId?: string
   depth?: 'quick' | 'full'
-  executor?: 'ephemeral' | 'persistent'
+  /**
+   * Execution substrate override. Absent = the successor inherits the old
+   * goal's value; when NEITHER side carries one the unset field resolves to
+   * 'direct' at dispatch (the v0.35 default substrate) — createGoal does not
+   * fabricate the key.
+   */
+  executor?: 'ephemeral' | 'persistent' | 'direct'
   role?: string
   subgoal?: string
 }
@@ -504,6 +552,240 @@ async function writeRoundLog(root: string, goalId: string | undefined, round: nu
   await writeFile(roundLogPath(root, goalId, round), JSON.stringify(result, null, 2))
 }
 
+// --- v0.36 round journal (durability slice 1) --------------------------------
+// A BACKGROUND round's handle lives only in the plugin instance's memory map
+// (src/index.ts `running`); a hot reload or host restart evaporates it and the
+// settled result becomes unreachable — the pre-v0.36 silent-loss incident. The
+// journal is the round's launch-time durable trace: written immediately after
+// the handle is installed, removed when the round is folded into the official
+// record. Reconciliation at board-rehydrate time uses it to mark the goal
+// 'interrupted' (and point at the journal) instead of a forever-fake 'running'.
+
+/** Launch-time durable trace of one in-flight background round. */
+export interface RoundJournal {
+  goalId: string
+  round: number
+  /** Epoch milliseconds when the background round was launched. */
+  startedAt: number
+  /** Execution substrate the round was launched on (unset resolves 'direct'). */
+  executor: 'ephemeral' | 'persistent' | 'direct'
+  subgoal: string
+  /** Work order, truncated to the first 500 characters (audit, not a replay). */
+  brief?: string
+  /** Per-role launch configuration (provider/model/reasoningEffort only). */
+  config?: { roles?: Record<string, { provider?: string; model?: string; reasoningEffort?: string } | undefined> }
+  /** Owning session id, when known. */
+  sessionId?: string
+  /** Epoch milliseconds of the plugin module instance that launched the round. */
+  instanceEpoch: number
+  /**
+   * v0.37 zombie-instance guard: collision-free token of the plugin module
+   * instance that launched the round (matches `active-instance.json`'s
+   * `instanceToken`). Purely forensic here — the guard verdict is computed
+   * against the active-instance file, not the journal.
+   */
+  instanceToken?: string
+}
+
+// --- v0.37 active-instance registry (durability slice 3, zombie guard) ------
+// A hot reload re-imports the plugin module inside the SAME host process: the
+// old module instance's in-flight closures (round-settle continuations,
+// decision-path folds) keep running as ZOMBIES while the new instance
+// reconciles the interrupted rounds and restarts them. Without a fence the
+// zombie then folds into the same files the new instance owns — it writes
+// round-*.json records, deletes the salvage journal, overwrites the corrected
+// board snapshot, and even launches a parallel round N+1 that races the new
+// instance's restart. The registry below is the fence: exactly one module
+// instance per workspace claims `.cybernetics/active-instance.json`
+// (write-once-per-instance, newest-instance-wins; same-process reloads order by
+// the process-local incarnation counter, cross-process/restart claims by epoch),
+// and every durability write path checks the claim before touching the disk —
+// positive evidence of a NEWER owner means "I am the zombie: degrade to
+// read-only, write NOTHING".
+
+/** On-disk claim record: which plugin instance currently owns the workspace's durability writes. */
+export interface ActiveInstanceFile {
+  version: number
+  /** Collision-free per-module-instance identity token (randomUUID at module load). */
+  instanceToken: string
+  /** Display timestamp: epoch milliseconds when the owning module instance loaded. */
+  epoch: number
+  /**
+   * Process-local module incarnation counter (v0.37 hardening). Meaningful
+   * only while `pid` is the reader's own process: a hot reload re-imports the
+   * module inside that process, and the strictly larger sequence is unambiguously
+   * the newer instance even when both loads share one Date.now millisecond.
+   */
+  instanceSeq?: number
+  /** Owning process id (a same-process reload SHARES the pid — inside one pid the sequence above is the ordering evidence). */
+  pid: number
+  /** Epoch milliseconds when this instance wrote its claim. */
+  claimedAt: number
+}
+
+export const ACTIVE_INSTANCE_FILE_VERSION = 1
+
+/** Absolute path of the workspace's active-instance claim file. */
+export function activeInstancePath(root: string): string {
+  return join(root, STATE_DIR, 'active-instance.json')
+}
+
+/**
+ * Write this instance's claim on the workspace (temp file + rename, same
+ * durability pattern as the board snapshot). Never throws — a read-only
+ * workspace degrades the whole guard to fail-open, exactly like the journal
+ * and snapshot writes degrade. Callers MUST invoke this at most once per
+ * module instance per workspace (the write-once invariant in src/index.ts):
+ * unconditional re-claims would let a zombie steal the claim back from the
+ * live instance.
+ */
+export async function writeActiveInstance(root: string, claim: { instanceToken: string; epoch: number; instanceSeq?: number }): Promise<string | undefined> {
+  const file = activeInstancePath(root)
+  const payload: ActiveInstanceFile = {
+    version: ACTIVE_INSTANCE_FILE_VERSION,
+    instanceToken: claim.instanceToken,
+    epoch: claim.epoch,
+    ...(typeof claim.instanceSeq === 'number' && Number.isFinite(claim.instanceSeq) ? { instanceSeq: claim.instanceSeq } : {}),
+    pid: process.pid,
+    claimedAt: Date.now(),
+  }
+  const tmp = `${file}.${process.pid}-${Math.random().toString(36).slice(2, 10)}.tmp`
+  try {
+    await mkdir(join(root, STATE_DIR), { recursive: true })
+    await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+    await rename(tmp, file)
+    return file
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Read the workspace's active-instance claim. Missing file, unreadable file,
+ * invalid JSON, wrong version or a malformed payload all mean "no claim on
+ * record" — the caller treats that as fail-open (never a zombie verdict on
+ * absent evidence). Never throws.
+ */
+export async function readActiveInstance(root: string): Promise<ActiveInstanceFile | undefined> {
+  let text: string
+  try {
+    text = await readFile(activeInstancePath(root), 'utf8')
+  } catch {
+    return undefined
+  }
+  try {
+    const parsed = JSON.parse(text) as Partial<ActiveInstanceFile> | null
+    if (parsed === null || typeof parsed !== 'object') return undefined
+    if (parsed.version !== ACTIVE_INSTANCE_FILE_VERSION) return undefined
+    if (typeof parsed.instanceToken !== 'string' || parsed.instanceToken.length === 0) return undefined
+    if (typeof parsed.epoch !== 'number' || !Number.isFinite(parsed.epoch)) return undefined
+    return {
+      version: ACTIVE_INSTANCE_FILE_VERSION,
+      instanceToken: parsed.instanceToken,
+      epoch: parsed.epoch,
+      ...(typeof parsed.instanceSeq === 'number' && Number.isFinite(parsed.instanceSeq) ? { instanceSeq: parsed.instanceSeq } : {}),
+      pid: typeof parsed.pid === 'number' ? parsed.pid : 0,
+      claimedAt: typeof parsed.claimedAt === 'number' ? parsed.claimedAt : 0,
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/** Absolute journal path of one round (`.cybernetics/round-<slug>-<N>.journal.json`). */
+export function roundJournalPath(root: string, goalId: string | undefined, round: number): string {
+  const slug = (goalId ?? 'goal').replace(/[^a-zA-Z0-9._-]/g, '_')
+  return join(root, STATE_DIR, `round-${slug}-${round}.journal.json`)
+}
+
+/**
+ * Write the launch journal of one background round (temp file + rename, same
+ * durability pattern as the board snapshot). Never throws — journal loss is
+ * observability degradation, never a reason to fail the launch.
+ */
+export async function writeRoundJournal(root: string, journal: RoundJournal): Promise<string | undefined> {
+  const file = roundJournalPath(root, journal.goalId, journal.round)
+  const tmp = `${file}.${process.pid}-${Math.random().toString(36).slice(2, 10)}.tmp`
+  try {
+    await mkdir(join(root, STATE_DIR), { recursive: true })
+    await writeFile(tmp, `${JSON.stringify(journal, null, 2)}\n`, 'utf8')
+    await rename(tmp, file)
+    return file
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Remove one round's journal after its official record landed. Returns true
+ * when a journal file was actually removed — the caller records that on the
+ * round JSON (`journalArchived`). Never throws.
+ */
+export async function removeRoundJournal(root: string, goalId: string | undefined, round: number): Promise<boolean> {
+  const file = roundJournalPath(root, goalId, round)
+  if (!existsSync(file)) return false
+  try {
+    await rm(file, { force: true })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Reconciliation scan (v0.36 durability slice 2): every journal file of one
+ * goal whose round NEVER folded and that the goal has not already recovered
+ * past — i.e. a round that was launched but never folded. Two kinds of
+ * debris are excluded:
+ *   - stale debris: a journal whose OWN round record exists (the fold landed,
+ *     only the journal removal failed);
+ *   - recovered-past debris: a journal whose round number does not exceed the
+ *     goal's highest folded round record. After an interrupted goal restarts,
+ *     the interrupted round number is retired (reconciliation bumps
+ *     `loop.round`), so later rounds fold higher records — the orphaned
+ *     journal then stays on disk purely as audit evidence and must NEVER
+ *     re-report the goal as interrupted (otherwise every future collect
+ *     would misread a healthy recovered goal as a lost round).
+ * Never throws; an unreadable directory yields an empty list.
+ */
+export async function findInterruptedJournals(root: string, goalId: string): Promise<Array<{ round: number; journalPath: string; journal?: RoundJournal }>> {
+  const slug = goalId.replace(/[^a-zA-Z0-9._-]/g, '_')
+  const prefix = `round-${slug}-`
+  let names: string[]
+  try {
+    names = await readdir(join(root, STATE_DIR))
+  } catch {
+    return []
+  }
+  // Highest folded round of this goal in the same directory pass. Round
+  // numbers are monotonic (v0.36 retirement), so a journal at or below this
+  // mark can no longer represent the CURRENT in-flight round.
+  let maxRecordRound = 0
+  for (const name of names) {
+    if (!name.startsWith(prefix) || !name.endsWith('.json') || name.endsWith('.journal.json')) continue
+    const n = Number(name.slice(prefix.length, -'.json'.length))
+    if (Number.isFinite(n) && n > maxRecordRound) maxRecordRound = n
+  }
+  const out: Array<{ round: number; journalPath: string; journal?: RoundJournal }> = []
+  for (const name of names) {
+    if (!name.startsWith(prefix) || !name.endsWith('.journal.json')) continue
+    const round = Number(name.slice(prefix.length, -'.journal.json'.length))
+    if (!Number.isFinite(round)) continue
+    if (round <= maxRecordRound) continue // debris: folded (same round) or recovered past (later rounds)
+    const journalPath = join(root, STATE_DIR, name)
+    let journal: RoundJournal | undefined
+    try {
+      const parsed = JSON.parse(await readFile(journalPath, 'utf8')) as RoundJournal
+      if (parsed !== null && typeof parsed === 'object') journal = parsed
+    } catch {
+      // A corrupt journal still counts as evidence — the path is the salvage pointer.
+    }
+    out.push({ round, journalPath, ...(journal !== undefined ? { journal } : {}) })
+  }
+  out.sort((a, b) => a.round - b.round)
+  return out
+}
+
 /**
  * Append one revision line to `.cybernetics/revisions-<newGoalId>.jsonl`.
  * One line per transition, so a revision chain is readable (and greppable)
@@ -521,8 +803,10 @@ export async function writeRevisionLog(root: string, newGoalId: string, record: 
 /**
  * Build the successor goal of an append-only revision. Everything the old goal
  * owned that is not per-round state — title, objective, depth, executor, role —
- * is inherited unless a seed field overrides it; the new goal starts at round 0
- * and carries `parentGoalId`. Pure: it neither mutates nor registers anything.
+ * is inherited unless a seed field overrides it (an executor absent on both
+ * sides stays unset: it resolves to 'direct' at dispatch); the new goal starts
+ * at round 0 and carries `parentGoalId`. Pure: it neither mutates nor
+ * registers anything.
  */
 export function createGoal(previous: LoopState | undefined, seed: GoalSeed): LoopState {
   const objective = seed.objective ?? previous?.objective ?? previous?.title ?? ''
@@ -604,6 +888,14 @@ export async function startRound(
  * Fold a settled workflow run into the round result + controller decision:
  * normalize the outcome, append the audit log. Pure w.r.t. loop state —
  * the caller applies the decision to its LoopState.
+ *
+ * v0.37 zombie-instance guard: `options.diskWrite === false` downgrades the
+ * fold to a PURE-MEMORY computation — no round record is written and the
+ * launch journal is left in place (it is the salvage evidence the new
+ * instance's reconciliation already pointed at). The result/decision are
+ * still computed so the caller can report what WOULD have folded; nothing
+ * durable changes. Absent/failed guard resolution must pass true (the
+ * pre-v0.37 behavior, fail-open).
  */
 export async function foldRound(
   root: string,
@@ -611,6 +903,7 @@ export async function foldRound(
   settled: { stopReason: string; value?: unknown; error?: unknown },
   state: LoopState,
   config: ControllerConfig,
+  options: { diskWrite?: boolean } = {},
 ): Promise<{ result: RoundResult; decision: ControllerDecision }> {
   let result: RoundResult
   if (settled.stopReason !== 'completed') {
@@ -618,12 +911,30 @@ export async function foldRound(
   } else {
     result = settled.value as RoundResult
   }
-  // v0.6 audit: record which substrate ran the round.
-  const logged: RoundResult = { ...result, executor: state.executor ?? 'ephemeral' }
+  // v0.6 audit: record which substrate ran the round. v0.35: an unset
+  // executor resolves to 'direct' — the round file must name the substrate
+  // that actually ran, and unset now MEANS direct (the workflow substrate is
+  // opt-in via an explicit executor 'ephemeral').
+  const logged: RoundResult = { ...result, executor: state.executor ?? 'direct' }
   // v0.21 audit: per-role effective model target (script rows win, config +
   // fallbacks fill the gaps), so every round file names what ran on what.
   logged.agents = mergeAgentAudit(config, state, result)
-  await writeRoundLog(root, state.goalId, round, logged)
+  // v0.36 durability: retire the launch journal together with this fold. The
+  // journal is removed only AFTER the round log write succeeded (a crash
+  // mid-fold keeps the journal for reconciliation), so the audit flag is
+  // decided by a pre-write existence check: true means "this fold retired the
+  // journal". A removal failure leaves harmless stale debris — the
+  // reconciliation scan treats a journal whose round record exists as debris,
+  // never as an interrupted round.
+  // v0.37 zombie guard: diskWrite === false skips BOTH writes. The journal
+  // MUST survive a zombie fold — the live instance's collect/interrupted
+  // error path reads it as the salvage pointer.
+  if (options.diskWrite !== false) {
+    const hadJournal = existsSync(roundJournalPath(root, state.goalId, round))
+    if (hadJournal) logged.journalArchived = true
+    await writeRoundLog(root, state.goalId, round, logged)
+    if (hadJournal) await removeRoundJournal(root, state.goalId, round)
+  }
   // Return the logged (audit-complete) result: callers mirror `agents` onto
   // the board via `loop.models` and the tool result reads from the same shape.
   return { result: logged, decision: decide(result, state, config) }

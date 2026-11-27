@@ -59,7 +59,7 @@ const tool = tools[0]
 const exec = { agent: parent, signal: undefined }
 
 // 1. blocking round on a fresh goal; settle met → pause(met)
-const p = tool.execute({ action: 'round', title: '同步轮测试', brief: '委托书：验证 roundFile 暴露' }, exec)
+const p = tool.execute({ action: 'round', title: '同步轮测试', brief: '委托书：验证 roundFile 暴露', executor: 'ephemeral' }, exec)
 const before = engine.runs.length
 for (let i = 0; i < 100 && engine.runs.length === before; i++) {
   await new Promise((r) => setImmediate(r))
@@ -120,7 +120,7 @@ const gid = out.goalId
 // 5. collect misuse on a goal with NO round history → still actionable, no file hint
 {
   const before = engine.runs.length
-  const q = tool.execute({ action: 'round', title: '零轮目标', brief: '委托书C' }, exec)
+  const q = tool.execute({ action: 'round', title: '零轮目标', brief: '委托书C', executor: 'ephemeral' }, exec)
   for (let i = 0; i < 100 && engine.runs.length === before; i++) await new Promise((r) => setImmediate(r))
   engine.runs.at(-1).settle({ stopReason: 'failed', error: 'boom' })
   const failed = await q
@@ -138,7 +138,7 @@ const gid = out.goalId
 // 6. start + collect on a background round: the folded collect result carries
 //    the same roundFile pointer (path + report summary) as the sync path
 {
-  const started = await tool.execute({ action: 'start', title: '后台轮', brief: '委托书D' }, exec)
+  const started = await tool.execute({ action: 'start', title: '后台轮', brief: '委托书D', executor: 'ephemeral' }, exec)
   const runBg = engine.runs.at(-1)
   runBg.settle({
     stopReason: 'completed',

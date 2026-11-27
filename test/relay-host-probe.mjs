@@ -31,7 +31,7 @@ if (!existsSync(approvalPath) || !existsSync(cordisPath)) {
   process.exit(0)
 }
 
-const { Context } = await import(pathToFileURL(cordisPath).href)
+const { Context, Service } = await import(pathToFileURL(cordisPath).href)
 const { ApprovalService } = await import(pathToFileURL(approvalPath).href)
 const { apply } = await import(pathToFileURL(fileURLToPath(new URL('../src/index.ts', import.meta.url))).href)
 
@@ -57,7 +57,26 @@ function fakeSession(id, { openTurn = true, parentSession, origin, delegationDep
 
 const agentOf = (id, session) => ({ id, session, ctx: undefined })
 
-const service = new ApprovalService(new Context(), { policy: 'ask' })
+const approvalCtx = new Context()
+// Host drift adapter (current dsh-user-approval): ApprovalService now derives
+// policy/turnOpen through the session-projection registry instead of scanning
+// the session itself. The probe constructs the service manually (outside a
+// cordis plugin lifecycle), so it must provide the same registry seam and run
+// the service init hook explicitly. The fold below is exactly the definition's
+// event semantics over the minimal in-memory session log.
+approvalCtx.sessionProjections = {
+  async register(definition) {
+    return {
+      stateOf(session) {
+        let state = definition.init()
+        for (const event of session.events ?? []) state = definition.apply(state, event)
+        return state
+      },
+    }
+  },
+}
+const service = new ApprovalService(approvalCtx, { policy: 'ask' })
+await service[Service.init]()
 const rootCtx = service.ctx
 
 // Registration order is what the real host has: api-remotes registers its

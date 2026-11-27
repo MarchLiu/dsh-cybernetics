@@ -186,6 +186,41 @@ export function noteTeamMember(
   }
 }
 
+/**
+ * Record one direct-executor child (v0.33) on its goal's board. Direct
+ * children are started through `ctx.subagents.startActivation` — they never
+ * pass through the workflow engine, so neither the run-link seam
+ * (linkRunToGoal/workflow events) nor the teammate seam applies; the executor
+ * registers each activation's child id explicitly at start time, then calls
+ * again with `outcome` after the activation settles — the direct path has no
+ * workflow/agent-end event, so without this second write the goal tab's chip
+ * would stay forever "running". Same dedupe/publish discipline as
+ * noteTeamMember, but with the caller's role ('task'/'verify'/'triage')
+ * instead of the hardcoded teammate 'task'.
+ * @returns true when a goal record changed.
+ */
+export function noteDirectAgent(
+  session: unknown,
+  goalId: string | undefined,
+  childId: string,
+  role: string,
+  label: string,
+  outcome?: 'completed' | 'failed' | 'cancelled',
+): boolean {
+  try {
+    if (typeof session !== 'object' || session === null) return false
+    if (typeof goalId !== 'string' || goalId.length === 0 || childId.length === 0) return false
+    const board = boardSource?.().get(session)
+    const loop = board?.get(goalId)
+    if (loop === undefined) return false
+    const changed = recordAgent(loop, childId, role, label, outcome)
+    if (changed) publish(session)
+    return changed
+  } catch {
+    return false
+  }
+}
+
 /** Test/diagnostic seam: drop the session board's goal records is NOT needed —
  * records live on the loop and fold into the board snapshot naturally. */
 export type { GoalAgentRecord }

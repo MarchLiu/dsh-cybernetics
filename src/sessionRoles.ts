@@ -38,6 +38,12 @@ export interface SessionRolesOverride {
   label: string
   roles: Partial<Record<'task' | 'verify' | 'triage', SessionRoleSpec>>
   appliedAt: string
+  /**
+   * v0.38 pinned smart-selection flag: the session's own copy of the global
+   * `smartAgentModelSelection` toggle at pin time (undefined = off). Later
+   * global toggles never reach a pinned session.
+   */
+  smart?: boolean
 }
 
 /** Canonical session key: the session log id, falling back to the agent id. */
@@ -188,6 +194,7 @@ function planStateOf(data: unknown): SessionPlanState {
       label: c.label,
       roles: (c.roles !== null && typeof c.roles === 'object' ? c.roles : {}) as SessionRolesOverride['roles'],
       appliedAt: typeof c.appliedAt === 'string' ? c.appliedAt : '',
+      ...(c.smart === true ? { smart: true } : {}),
     },
   }
 }
@@ -214,4 +221,74 @@ export function cyberneticsSessionPlanProjection(): SessionPlanProjectionDefinit
     },
     stateVersion: 1,
   }
+}
+
+// --- v0.38 session plan pinning ----------------------------------------------
+//
+// Defect this closes: the dispatch read point folded the session override OVER
+// the live global fields (taskAgentModel/… + smartAgentModelSelection), and the
+// override itself lived only in the in-memory `store` — so (a) any role/field
+// the session plan did not cover tracked the global settings card, (b) a host
+// reload/new module instance dropped the in-memory store and the session
+// silently fell back to the GLOBAL plan (the「claude-connect 无产出」symptom
+// for a session that had run `use ihainan-swe`). Invariant now: the first
+// round of a session pins a plan (the `use` pick, or a snapshot of the global
+// defaults at entry), persisted as a `plugin:cybernetics/roles` record; the
+// dispatch reads ONLY the pinned plan; `use` is the only way to change it.
+
+/** Read the replayed projection override (survives host reloads). */
+export function projectedSessionRolesOverride(ctx: unknown, session: unknown): SessionRolesOverride | undefined {
+  const projections = (ctx as { sessionProjections?: { stateOf?(s: unknown, k: string): unknown } })?.sessionProjections
+  if (session == null || typeof projections?.stateOf !== 'function') return undefined
+  try {
+    const state = projections.stateOf(session, ROLES_PROJECTION_KEY)
+    const folded = planStateOf(state)
+    return folded.override ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Build a pin from folded global rows (default/verify/triage keys). */
+export function snapshotGlobalRoles(
+  globalRoles: Record<string, SessionRoleSpec | undefined>,
+  smart: boolean,
+  preset: string,
+): SessionRolesOverride {
+  const pick = (spec: SessionRoleSpec | undefined): SessionRoleSpec | undefined => {
+    if (!spec) return undefined
+    const out: SessionRoleSpec = {}
+    if (spec.provider) out.provider = spec.provider
+    if (spec.model) out.model = spec.model
+    if (spec.reasoningEffort) out.reasoningEffort = spec.reasoningEffort
+    return Object.keys(out).length > 0 ? out : undefined
+  }
+  const roles: SessionRolesOverride['roles'] = {}
+  const task = pick(globalRoles.default); if (task) roles.task = task
+  const verify = pick(globalRoles.verify); if (verify) roles.verify = verify
+  const triage = pick(globalRoles.triage); if (triage) roles.triage = triage
+  return {
+    preset: preset || 'global',
+    label: `进入时全局快照${preset ? `（${preset}）` : ''}`,
+    roles,
+    appliedAt: new Date().toISOString(),
+    ...(smart ? { smart: true } : {}),
+  }
+}
+
+/**
+ * Pinned dispatch roles: the base roles table keeps non-canonical role rows
+ * (e.g. `frontend`), but default/verify/triage come ONLY from the pin — an
+ * uncovered row means inherit the session agent, never the global field.
+ */
+export function pinnedRoles(
+  base: Record<string, SessionRoleSpec | undefined>,
+  pin: SessionRolesOverride,
+): Record<string, SessionRoleSpec | undefined> {
+  const out: Record<string, SessionRoleSpec | undefined> = { ...base }
+  delete out.default; delete out.verify; delete out.triage
+  if (pin.roles.task) out.default = { ...pin.roles.task }
+  if (pin.roles.verify) out.verify = { ...pin.roles.verify }
+  if (pin.roles.triage) out.triage = { ...pin.roles.triage }
+  return out
 }

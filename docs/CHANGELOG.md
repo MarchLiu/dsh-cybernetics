@@ -4,6 +4,61 @@
 > 当下的功能与使用方式以 [README.md](../README.md) 为准；协议细节见 [protocol.md](protocol.md)。
 > 约定：`src/` 改动需宿主重载生效；`lib/client.js` 改动需重启宿主（客户端模块图在宿主启动时构建）并刷新浏览器；`workflows/round.js` 改动热生效。
 
+## v0.37（2026-11-27）：active-instance 僵尸实例围栏——热重载后旧实例不得破坏新实例磁盘状态
+
+**问题**：热重载在同一宿主进程内重新导入插件模块；旧模块实例的在飞轮结算 continuation（尤其 `noticePolicy='decision'` 的后台折叠链）仍可作为「僵尸」继续运行。v0.36 已把 journal 与 interrupted 重灌落盘，但没有任何机制阻止僵尸随后写竞争 round 记录、删除 salvage journal、用陈旧内存板覆盖已修正快照，甚至自动续出并行 N+1 轮。
+
+**实现**：
+- **active-instance 认领注册表**（`src/controller.ts` + `src/index.ts`）：每个 workspace 由唯一模块实例认领 `.cybernetics/active-instance.json`（version/token/epoch/instanceSeq/pid/claimedAt；临时文件 + rename 原子替换；缺失/损坏/不可写均 fail-open）。认领采取 write-once-per-instance + read-before-write 反倒置规则，僵尸不能靠重试把认领抢回来。
+- **真实新旧排序**：同进程热重载由 `globalThis` 上的 incarnation 计数 `INSTANCE_SEQUENCE` 排序，修复初版「同毫秒加载时用随机 token 字典序决胜」的 50% 倒置/测试抖动缺陷；跨进程/重启按模块出生 epoch，无法排序的同 epoch 外来认领保守保留既有 owner。
+- **写前围栏**：round 记录写入、journal 退休、board 投影/快照、revision audit、后台 launch/continue 链全部先解析认领。僵尸上的 decision 后台折叠零磁盘变更并只发一次 collect 提醒；insert 路径的僵尸 `collect` 降级为纯内存折叠；阻塞轮跨热重载同样 memory-only 并在工具结果里带 `zombieSuppressed` 诚实标记；用户驱动的僵尸 `start`/`revise` 硬拒绝。
+- **首次接触同步认领**：工具执行先 await 首次认领再重灌/发布，`claimInflight` 共享机会性 inbox 认领，避免「30 秒节流命中进行中的 fire-and-forget 认领导致工具路径提前返回」的同步缺口；inbox 认领仍不阻塞输入处理。进程全局按 root 互斥锁把同进程多个模块实例的 read-before-write 认领串行化，避免首次认领交错导致旧实例最后落盘倒置获胜。
+
+**测试**：`test/v36-zombie-instance-guard.mjs`（真实 query-string ESM 重导入模拟新模块实例）覆盖 decision/insert 僵尸零写盘、僵尸 collect memory-only、revision audit 围栏、N+1 抑制、salvage 保留、健康 decision 链零回归、legacy workspace 初始化、cancel 路径、write-once、foreign epoch 排序与同进程 incarnation 递增。`test/relay-host-probe.mjs` 适配当前宿主 `ApprovalService` 的 session-projection 初始化要求（测试夹具修复，非插件行为变更）。全量离线回归通过；`npx tsc --noEmit` 保持基线 16 个 TS5097 噪音、非 TS5097 为 0。
+
+**已知边界**：该机制是热重载围栏，不是分布式锁；僵尸若在新实例首次工具执行/消息活动之前结算，仍处证据边界外。多进程共享同一 workspace 采取 fail-closed：拥有认领的新进程异常退出不会自动让旧幸存者恢复写入，因为文件无法证明其在飞工作已结束。`package.json` 版本号由用户决定（本轮不动）。
+
+## v0.36（2026-11-27）：后台轮 journal + interrupted 重灌——热重载/宿主重启不再静默丢轮
+
+**问题**：后台轮句柄只存在插件模块实例内存里；热重载/宿主重启后，`collect` 只剩通用误用错误，goal 板还可能长期显示假 `running`，任务代理即使已经完成也无法取回结果。
+
+**实现**：
+- **启动 journal**：后台轮句柄安装后立即写 `.cybernetics/round-<goalId>-<N>.journal.json`（goalId/round/startedAt/executor/subgoal/前 500 字 brief/角色配置/sessionId/instanceEpoch；v0.37 起还带 instanceToken 供取证）。正式 round 记录落盘后才删除 journal，记录写 `journalArchived: true`；journal 写入失败只降级可观测性，不阻断启动。
+- **重灌 reconciliation**：空内存板恢复快照时，仍标 `running` 且当前实例无 live handle 的目标改标 `paused` + `interrupted`；note 指名 journal 路径（无 journal 的历史行也诚实说明无 salvage 证据）。`collect` 对这类目标给出热重载/宿主重启专属错误与 journal 路径，区别于普通「collect 只配对 start」误用。
+- **轮次号退役与残骸识别**：被中断轮次号退役，重开从下一轮开始，孤儿 journal 作为审计残骸保留；已有同轮记录的 journal 视为 stale debris，已被后续轮恢复越过的 journal 视为 recovered-past debris，二者都不再误报 interrupted。
+
+**测试**：`test/v35-durability.mjs` 覆盖 journal 字段/截断、正常折叠退休、真实模块重导入后的 interrupted 重灌与 collect 错误、无 journal 历史行、stale/recovered-past 残骸、普通误用语义、cancel 折叠、board round-trip。`package.json` 版本号由用户决定（本轮不动）。
+
+## v0.35（2026-11-26）：默认执行器切换 direct——workflow 降级为显式逃生通道（用户裁定）
+
+**裁定**：direct executor 机制收尾（v0.34）+ live 冒烟 + 集成影响分析两轮真机验证通过后，用户裁定把 goal 轮的默认执行器切换为 `direct`（宿主侧 startActivation 编排，`reasoningEffort`/`maxTokens`/`agentPreset` 原生透传）；workflow 路径原样保留为显式逃生通道；用户遇到问题可自行关闭 cybernetics 模式排障。
+
+**默认切换点清单**（三值可选 `'ephemeral' | 'persistent' | 'direct'` 不变，缺省解析全部改为 `direct`；显式 `'ephemeral'` 仍走 workflow）：
+- `src/index.ts` `startAnyRound`：调度判定 `executor === undefined` 与 `'direct'` 同走 direct 基质，只有显式 `'ephemeral'` 落入 workflow 分支（v0.5 workflow+补丁路径逐字保留）；
+- `src/index.ts` `list` 动作：`g.executor ?? 'ephemeral'` → `?? 'direct'`（板面显示与下一轮真实基质一致）；
+- `src/index.ts` 智能选择分类输入：`target.executor ?? 'ephemeral'` → `?? 'direct'`（`computeSmartSelection` 对 direct 与 ephemeral 同权，仅 persistent 强制跳过 task 行——分支无遗漏）；
+- `src/controller.ts` `foldRound`：轮次审计 `executor: state.executor ?? 'ephemeral'` → `?? 'direct'`（round-*.json 必须写真实基质）；
+- `src/projection.ts` `normalizeGoal`/`toGoalView`：未设置 executor 的目标投影小标签由 `'ephemeral'` → `'direct'`（显式值原样透传）；
+- `src/index.ts` 工具 schema `executor` 描述、IMPLICIT_GUIDANCE 的 EXECUTOR 段、`LoopState.executor`/`GoalSeed.executor` 文档：全部改述「缺省 direct、ephemeral = 逃生通道、direct seam 异常时可用 ephemeral 重跑或关闭 cybernetics 模式排障」。
+
+**配套修复（v0.34 审计遗留的两处缺口，用户裁定方向后实施）**：
+- **阻塞轮重入守卫**：阻塞式 `action: "round"` 此前不写 running map（重入守卫、revise 的 roundInFlight 判定、cancel/wait 对它全部失明）。现在阻塞路径把 RunningRound 守卫写进同一个 map（启动前置入、finally 身份校验后删除；真实 handle 落地前 run/cancel/dispose 为 no-op，竞态窗口不抛错）。同一 goal 阻塞轮进行中的再次 `round` 得到指名「already has a round in flight」的明确报错；revise 自动中止决策树、cancel、wait 从此覆盖阻塞轮。revise 中止在跑阻塞轮时，阻塞调用对已 superseded 的 goal 不再折叠（返回指向后继的 no-fold 值，与后台路径的 superseded 早退同规则）。
+- **重试路径终态错误 loud 上抛**：`retryOnSessionModel`（direct 版 callRoleAgent 的 session 模型重试）此前按 round.js 保真把一切失败吞成 null；现按 v0.34 主路径同一契约升级——重试自身遇到终态类（engine-capability / invalid-effort，无论 startActivation 抛出还是结算 'error' 诊断）时 loud 上抛 `DirectRoundTerminalError`（规格标注 "(session-inherited route)"），普通 availability 失败仍按 workflow 保真折叠为 null（`test/v34` D10–D12 三态全 pin）。
+
+**测试**：`test/v33-direct-executor.mjs` 10c 重写为默认切换断言（无 executor → direct activations、workflow 引擎零调用、round 记录 + board list 均为 'direct'）+ 新增 10d 显式 `'ephemeral'` 仍走 workflow（逃生通道证据）；`test/v34-direct-errors.mjs` 新增 D10/D11（重试终态 throw/结算均 loud）、D12（重试普通可用性失败仍 null——非终态不升级）、E3（阻塞轮 running map 端到端：list 显示 running、并行 round 被指名报错、其它 goal 不受影响、结算后守卫清除可续轮）。v0.35 默认翻转波及 7 个断言旧缺省的测试文件（v03/v13/v16/v27/v28/v30/v31-round-file-hint），按其「workflow 路径语义」本意显式 pin `executor: 'ephemeral'`（v03 §20 的投影缺省断言改为期望 `'direct'`）。全量回归 29/29 离线测试文件 + plan-precedence.test.ts 全绿；`npx tsc --noEmit` 保持基线 16 错误（全部既有 TS5097，无新增）。
+
+**文档**：README/README.zh-CN 的 direct executor 章节更新为「v0.35 起默认基质 + 逃生通道用法 + directRoundTimeoutMs/maxDepth/错误分类/crash guard」；README.zh-CN 补齐此前缺失的 direct executor 整节。`package.json` 版本号由用户决定（本轮不动）。
+
+**生效手段**：仅 `src/` 改动——保存即触发宿主 watch 重载，无需构建/重装；未触碰 `lib/client.js`、workflow-ptc、effort-patch。
+
+## v0.34（2026-11-25）：direct executor 错误分类重写 + 机制完备性收尾
+
+**错误分类重写**（`src/direct-executor.ts`）：direct 路径的失败分类改为结构化信号优先——①错误链结构码（`error.code`、RemoteError `details.reason`、嵌套 `cause`≤8 层环安全、AggregateError `errors[]`）→ ②结算 `stopReason`（'aborted'=cancelled；'max-tokens'/'refusal'/'completed'/未知=null-result；'error'=诊断检查）→ ③构造器名仅留证据 → ④消息正则兜底（round.js 时代「提及 reasoningEffort 即回退」的宽正则移除，"提及"不再误判）。三个导出码集逐项 pin（`ENGINE_CAPABILITY_CODES` 11 项 / `INVALID_EFFORT_CODES` / `AVAILABILITY_CODES` 23 项 + HTTP_401/403/429/5xx）；engine-capability / invalid-effort 为终态 loud 失败（绝不丢掉所请求的能力/档位再假装回退成功），availability / null-result 才可用 session 模型重试，cancelled 永不回退；码优先于文本双向 pin。
+
+**机制补齐**：①轮级超时 `directRoundTimeoutMs`（settings volatile 字段，缺省 0 = 不启用）——到期中止在跑子代理、不启动后续、折叠为指名该配置项的 `failed` 值（推荐起点：full 30min / quick 10min，已写入 README 配置说明）；②`roles.<role>.maxDepth` 委派深度上限经 `specFor`→`runOnce`→preflight 全链透传（需后端 `depthLimit` 能力，缺失 loud 失败零激活）；③崩溃防护：board 重灌时把残留 `running` 行诚实标记 `paused` + 重启说明（goal 仍可驱动）；④dispose 逐路径核查无缺口。
+
+**测试**：新建 `test/v34-direct-errors.mjs`（19 断言节：码集逐项/HTTP 码/错误链/正则兜底/settlement 矩阵/真值表/8 类端到端含 loud 失败·回退·取消·result 拒绝·超时·事件形状/工具接线/崩溃防护）。v0.34 轮回归 29/29 全绿、tsc 基线 16 错误（TS5097 风格既有）。已知遗留两处（阻塞轮不写 running map、重试吞终态错误）由 v0.35 用户裁定后补齐，见上条。
+
 ## v0.30.1（2026-11-17）：侧边栏目标页补「回到主 agent 的对话」入口（同一 seam，主区行为不变）
 
 **问题**：主对话区「目标 / 控制」页签上的「对话 · 回到主 agent 的对话」入口在侧边栏的两个页面上不出现——`ConversationEntry` 旧实现要求 `props.openView`（会话页签渲染器合并的 owner prop，侧边栏组件永远拿不到），缺它直接 `return null`。

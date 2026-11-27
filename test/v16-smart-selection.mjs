@@ -436,7 +436,7 @@ async function makeHost({ llm, config = {}, brief, title = '任务' } = {}) {
   }
   apply(ctx, config)
   const tool = tools[0]
-  const out = await tool.execute({ action: 'start', title, brief }, { agent: parent, signal: undefined })
+  const out = await tool.execute({ action: 'start', title, brief, executor: 'ephemeral' }, { agent: parent, signal: undefined })
   return { engine, tool, parent, root, goalId: out.goalId, out }
 }
 
@@ -524,10 +524,10 @@ const liveRef = (value) => ({ get: () => value })
   apply(ctx, { smartAgentModelSelection: true })
   const tool = tools[0]
   const exec = { agent: parent, signal: undefined }
-  const first = await tool.execute({ action: 'start', title: '简单任务', brief: '删除 build 目录' }, exec)
+  const first = await tool.execute({ action: 'start', title: '简单任务', brief: '删除 build 目录', executor: 'ephemeral' }, exec)
   assert.equal(engine.runs[0].request.args.smartSelection.taskClass, 'trivial', 'round 1 classified from its own brief')
   await tool.execute({
-    action: 'revise', goalId: first.goalId, reason: '目标变更为困难任务',
+    action: 'revise', goalId: first.goalId, reason: '目标变更为困难任务', executor: 'ephemeral',
     objective: '用 Rust 实现一个并发运行时并验证正确性', brief: '用 Rust 实现一个并发运行时并验证正确性',
   }, exec)
   const reviseArgs = engine.runs.at(-1).request.args

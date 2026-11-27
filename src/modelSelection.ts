@@ -116,7 +116,7 @@ export interface SmartSelectionInput {
   /** Round depth: quick decides ONLY the task row (verify/triage never run). */
   depth: 'quick' | 'full'
   /** Persistent teammates reject model overrides — the task row is skipped. */
-  executor: 'ephemeral' | 'persistent'
+  executor: 'ephemeral' | 'persistent' | 'direct'
   /** The role key the task agent reads this round (state.role ?? 'default'). */
   taskRoleKey: string
   /** The fully folded EXPLICIT overrides (roles table + flat fields + efforts). */
@@ -432,7 +432,7 @@ export function computeSmartSelection(input: SmartSelectionInput): SmartSelectio
 }
 
 /** Which roles this round actually decides, in audit order. */
-function decidedRoleKeys(taskRoleKey: string, depth: 'quick' | 'full', executor: 'ephemeral' | 'persistent'): Array<[string, 'task' | 'verify' | 'triage']> {
+function decidedRoleKeys(taskRoleKey: string, depth: 'quick' | 'full', executor: 'ephemeral' | 'persistent' | 'direct'): Array<[string, 'task' | 'verify' | 'triage']> {
   const keys: Array<[string, 'task' | 'verify' | 'triage']> = [[taskRoleKey || 'default', 'task']]
   if (depth !== 'quick') {
     keys.push(['verify', 'verify'], ['triage', 'triage'])
@@ -448,7 +448,7 @@ function decidedRoleKeys(taskRoleKey: string, depth: 'quick' | 'full', executor:
 function roleDecisionsForFallback(
   taskRoleKey: string,
   depth: 'quick' | 'full',
-  executor: 'ephemeral' | 'persistent',
+  executor: 'ephemeral' | 'persistent' | 'direct',
   explicit: RolesConfig,
   reason: string,
   prefix: string,

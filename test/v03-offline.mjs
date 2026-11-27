@@ -100,7 +100,7 @@ const exec = { agent: parent, signal: undefined }
 let goalId
 {
   const out = await tool.execute({
-    action: 'start', title: '测试任务A', brief: '完整工作委托书：做 X，验收 Y',
+    action: 'start', title: '测试任务A', brief: '完整工作委托书：做 X，验收 Y', executor: 'ephemeral',
   }, exec)
   assert.equal(out.started, true)
   assert.match(out.goalId, /^cyb-/)
@@ -150,7 +150,7 @@ let goalId
 
 // 7. start a second round then cancel it (correction-interrupt path)
 {
-  const out = await tool.execute({ action: 'start', goalId, brief: '修正：方向改为 Z' }, exec)
+  const out = await tool.execute({ action: 'start', goalId, brief: '修正：方向改为 Z', executor: 'ephemeral' }, exec)
   assert.equal(out.round, 2)
   const c = await tool.execute({ action: 'cancel', goalId, brief: '用户打断：方向改为 Z' }, exec)
   assert.ok(c.cancelled)
@@ -165,7 +165,7 @@ let goalId
 // 8. blocking round on a SECOND goal; met verdict → pause(met), status tracked
 // (blocking: schedule the settle first, then await the execute promise)
 {
-  const p = tool.execute({ action: 'round', title: '测试任务B', brief: '委托书B' }, exec)
+  const p = tool.execute({ action: 'round', title: '测试任务B', brief: '委托书B', executor: 'ephemeral' }, exec)
   // Wait until the execute path has actually started the run (readFile is async).
   const before = engine.runs.length
   for (let i = 0; i < 100 && engine.runs.length === before; i++) {
@@ -559,7 +559,7 @@ let goalId
   const goalEvents = () => appends.filter((e) => e.type === EVENT_TYPE)
 
   // creation + background round start
-  const a = await tool8.execute({ action: 'start', title: '投影任务A', brief: '委托书A' }, exec8)
+  const a = await tool8.execute({ action: 'start', title: '投影任务A', brief: '委托书A', executor: 'ephemeral' }, exec8)
   assert.ok(goalEvents().length >= 1, 'goal creation published a cybernetics/goals event')
   const atStart = goalEvents().at(-1).data
   assert.equal(atStart.goals.length, 1, 'payload carries the whole board')
@@ -587,7 +587,7 @@ let goalId
   assert.match(afterSettle.goals[0].subgoal, /缺口X/)
 
   // a second goal: the same event now carries BOTH goals (multi-goal invariant)
-  const p = tool8.execute({ action: 'round', title: '投影任务B', brief: '委托书B' }, exec8)
+  const p = tool8.execute({ action: 'round', title: '投影任务B', brief: '委托书B', executor: 'ephemeral' }, exec8)
   const before = engine8.runs.length
   for (let i = 0; i < 100 && engine8.runs.length === before; i++) await new Promise((r) => setImmediate(r))
   engine8.runs.at(-1).settle({
@@ -651,7 +651,7 @@ let goalId
   const fresh = snap.goals.find((g) => g.goalId === 'g-new')
   assert.equal(failed.status, 'failed', 'paused(failed) surfaces as failed for the tab badge')
   assert.equal(failed.depth, 'quick')
-  assert.equal(failed.executor, 'ephemeral', 'executor defaults to the workflow agent until v0.6 adapter')
+  assert.equal(failed.executor, 'direct', 'executor defaults to direct since v0.35 (unset resolves direct)')
   assert.deepEqual(failed.revisions, [])
   assert.equal(fresh.status, 'pending', 'a board goal with no round yet is pending')
   assert.equal(fresh.depth, 'full', 'depth defaults to full')
@@ -808,7 +808,7 @@ if (req === 'react/jsx-runtime') return jsx
     triage: { auto: [], defer: [], reject: [], human: [] },
   }
 
-  const a = await tool23.execute({ action: 'start', title: '修订前任务', brief: '旧委托书' }, exec23)
+  const a = await tool23.execute({ action: 'start', title: '修订前任务', brief: '旧委托书', executor: 'ephemeral' }, exec23)
   engine23.runs[0].settle({ stopReason: 'completed', value: metRound })
   await new Promise((r) => setImmediate(r))
   await tool23.execute({ action: 'collect', goalId: a.goalId }, exec23)
@@ -877,7 +877,7 @@ if (req === 'react/jsx-runtime') return jsx
   const tool24 = host.tools[0]
   const exec24 = { agent: host.parent, signal: undefined }
 
-  const a = await tool24.execute({ action: 'start', title: '打断任务', brief: 'b' }, exec24)
+  const a = await tool24.execute({ action: 'start', title: '打断任务', brief: 'b', executor: 'ephemeral' }, exec24)
   const runA = engine24.runs[0]
   const ra = await tool24.execute({
     action: 'revise', goalId: a.goalId, reason: '方向错误', abortPrevious: true,
@@ -886,7 +886,7 @@ if (req === 'react/jsx-runtime') return jsx
   assert.equal(runA.disposed, true, 'the cancelled run is disposed (no leaked handle)')
   assert.match(ra.aborted ?? '', /中止/)
 
-  const b = await tool24.execute({ action: 'start', title: '等待任务', brief: 'b' }, exec24)
+  const b = await tool24.execute({ action: 'start', title: '等待任务', brief: 'b', executor: 'ephemeral' }, exec24)
   const runB = engine24.runs.at(-1)
   const runsBefore = engine24.runs.length
   const rb = await tool24.execute({ action: 'revise', goalId: b.goalId, reason: '补充要求' }, exec24)
@@ -1215,7 +1215,7 @@ let boardSnapshot
   const exec34 = { agent: host34.parent, signal: undefined }
 
   const started = await tool34.execute({
-    action: 'start', title: '持久化任务', brief: '委托书P', depth: 'quick',
+    action: 'start', title: '持久化任务', brief: '委托书P', depth: 'quick', executor: 'ephemeral',
   }, exec34)
   const boardFile = join(persistRoot, '.cybernetics', 'board-sess-persist.json')
   const saved = JSON.parse(await readFile(boardFile, 'utf8'))
@@ -1436,7 +1436,7 @@ let boardSnapshot
 
   // Same ctx, executor omitted (ephemeral): the round still starts.
   const runsBefore39 = engine39.runs.length
-  const started39 = await tool39.execute({ action: 'start', title: '无团队临时任务', brief: '做 Y' }, exec39)
+  const started39 = await tool39.execute({ action: 'start', title: '无团队临时任务', brief: '做 Y', executor: 'ephemeral' }, exec39)
   assert.equal(started39.started, true)
   assert.equal(engine39.runs.length, runsBefore39 + 1, 'ephemeral round started on the team-less ctx')
   assert.match(started39.goalId, /^cyb-/)
@@ -1582,7 +1582,7 @@ let boardSnapshot
   assert.doesNotMatch(rejected42.message, /without inject/, 'never leaks the Cordis proxy exception')
 
   const runsBefore42 = engine42.runs.length
-  const started42 = await tool42.execute({ action: 'start', title: '临时任务', brief: '做 Y' }, exec42)
+  const started42 = await tool42.execute({ action: 'start', title: '临时任务', brief: '做 Y', executor: 'ephemeral' }, exec42)
   assert.equal(started42.started, true)
   assert.equal(engine42.runs.length, runsBefore42 + 1, 'ephemeral round still starts on the service-less ctx')
   assert.match(started42.goalId, /^cyb-/)
@@ -2046,7 +2046,7 @@ console.log(JSON.stringify({
   // (a) running + objective rewritten → auto abort
   {
     const { tool, exec, e } = await mk()
-    const g = await tool.execute({ action: 'start', title: '旧方向', brief: 'b' }, exec)
+    const g = await tool.execute({ action: 'start', title: '旧方向', brief: 'b', executor: 'ephemeral' }, exec)
     const oldRun = e.runs[0]
     const r = await tool.execute({ action: 'revise', goalId: g.goalId, reason: '目标被校准，旧方向作废', objective: '新目标' }, exec)
     assert.equal(oldRun.cancelled, true, 'auto: contradicting in-flight round is cancelled')
@@ -2063,7 +2063,7 @@ console.log(JSON.stringify({
   // (b) running + same objective → wait (old run untouched, audit says auto/false)
   {
     const { tool, exec, e } = await mk()
-    const g = await tool.execute({ action: 'start', title: '可复用任务', brief: 'b' }, exec)
+    const g = await tool.execute({ action: 'start', title: '可复用任务', brief: 'b', executor: 'ephemeral' }, exec)
     const oldRun = e.runs[0]
     const r = await tool.execute({ action: 'revise', goalId: g.goalId, reason: '补充验收标准' }, exec)
     assert.equal(oldRun.cancelled, false, 'auto: valuable in-flight round keeps running')
@@ -2080,7 +2080,7 @@ console.log(JSON.stringify({
   // (c) old agent finished → direct start, no abort attempted
   {
     const { tool, exec, e } = await mk()
-    const g = await tool.execute({ action: 'start', title: '已完成任务', brief: 'b' }, exec)
+    const g = await tool.execute({ action: 'start', title: '已完成任务', brief: 'b', executor: 'ephemeral' }, exec)
     e.runs[0].settle({ stopReason: 'completed', value: metRound })
     await new Promise((r) => setImmediate(r))
     await tool.execute({ action: 'collect', goalId: g.goalId }, exec)
@@ -2100,7 +2100,7 @@ console.log(JSON.stringify({
     apply(host.ctx, {})
     const tool = host.tools[0]
     const exec = { agent: host.parent, signal: undefined }
-    const g = await tool.execute({ action: 'start', title: '兼容任务', brief: 'b' }, exec)
+    const g = await tool.execute({ action: 'start', title: '兼容任务', brief: 'b', executor: 'ephemeral' }, exec)
     const oldRun = e.runs[0]
     const r = await tool.execute({ action: 'revise', goalId: g.goalId, reason: '目标重写', objective: '全新目标' }, exec)
     assert.equal(oldRun.cancelled, false, 'mode off: omitted abortPrevious still defaults to false (unchanged)')
@@ -2130,6 +2130,7 @@ console.log(JSON.stringify({
   assert.equal(Config.dict.roles.meta?.volatile, undefined, 'roles is NOT volatile since v0.8.4 (gone from the panel; configured via profile yaml)')
   assert.equal(Config.dict.roundsPerSubgoal.meta?.volatile, true, 'roundsPerSubgoal is volatile (panel-editable)')
   assert.equal(Config.dict.maxConcurrentRounds.meta?.volatile, true, 'maxConcurrentRounds is volatile (panel-editable)')
+  assert.equal(Config.dict.directRoundTimeoutMs.meta?.volatile, true, 'directRoundTimeoutMs is volatile (v0.34: direct-executor round timeout, live on the next round)')
   assert.equal(Config.dict.noticePolicy.meta?.volatile, true, 'noticePolicy is volatile (v0.13.0: panel-editable, live on the very next settled round)')
   assert.deepEqual(v.roles.default, { provider: 'p', model: 'm' }, 'non-volatile roles resolves to a plain object (survives schema resolution)')
   // Schema-resolved arrays arrive as [] when unset — apply() must fall back to
@@ -2710,8 +2711,8 @@ console.log(JSON.stringify({
   }
   const form57 = volatileForm57(Config)
   assert.deepEqual(Object.keys(form57.dict ?? {}).sort(),
-    ['allGoalsMode', 'customPresets', 'hardGate', 'hintLocation', 'inputPolicy', 'maxConcurrentRounds', 'noticePolicy', 'presetPlan', 'presetRecommendation', 'roundsPerSubgoal', 'sidebarAutoOpenControl', 'sidebarAutoOpenGoal', 'smartAgentModelSelection', 'taskAgentModel', 'taskAgentReasoningEffort', 'triageAgentModel', 'triageAgentReasoningEffort', 'verifyAgentModel', 'verifyAgentReasoningEffort'],
-    'the served settings form exposes exactly the seventeen volatile fields (v0.17 added the preset-plan fields, v0.18.2 removed the auto-recommend-route input row, v0.19 added customPresets; roles still not served since v0.8.4)')
+    ['allGoalsMode', 'customPresets', 'directRoundTimeoutMs', 'hardGate', 'hintLocation', 'inputPolicy', 'maxConcurrentRounds', 'noticePolicy', 'presetPlan', 'presetRecommendation', 'roundsPerSubgoal', 'sidebarAutoOpenControl', 'sidebarAutoOpenGoal', 'smartAgentModelSelection', 'taskAgentModel', 'taskAgentReasoningEffort', 'triageAgentModel', 'triageAgentReasoningEffort', 'verifyAgentModel', 'verifyAgentReasoningEffort'],
+    'the served settings form exposes exactly the volatile fields (v0.17 added the preset-plan fields, v0.18.2 removed the auto-recommend-route input row, v0.19 added customPresets, v0.34 added the direct round timeout; roles still not served since v0.8.4)')
   assert.equal(isVolatilePath57(Config, ['roles']), false,
     'a roles write path is NOT volatile (v0.8.4): the panel neither serves nor writes it')
   // STALE-RUNTIME CONTROL: the pre-0.7.7 runtime face (only allGoalsMode
@@ -2747,14 +2748,14 @@ console.log(JSON.stringify({
     const hostForm = hostSchema.volatileForm(Config)
     assert.notEqual(hostForm, undefined, 'host volatileForm serves a form for the current schema')
     assert.deepEqual(Object.keys(hostForm.dict ?? {}).sort(),
-      ['allGoalsMode', 'customPresets', 'hardGate', 'hintLocation', 'inputPolicy', 'maxConcurrentRounds', 'noticePolicy', 'presetPlan', 'presetRecommendation', 'roundsPerSubgoal', 'sidebarAutoOpenControl', 'sidebarAutoOpenGoal', 'smartAgentModelSelection', 'taskAgentModel', 'taskAgentReasoningEffort', 'triageAgentModel', 'triageAgentReasoningEffort', 'verifyAgentModel', 'verifyAgentReasoningEffort'],
-      'the REAL host volatileForm serves exactly the seventeen volatile fields (v0.17 added the preset-plan fields, v0.18.2 removed the auto-recommend-route input, v0.19 added customPresets; roles is off the panel since v0.8.4)')
+      ['allGoalsMode', 'customPresets', 'directRoundTimeoutMs', 'hardGate', 'hintLocation', 'inputPolicy', 'maxConcurrentRounds', 'noticePolicy', 'presetPlan', 'presetRecommendation', 'roundsPerSubgoal', 'sidebarAutoOpenControl', 'sidebarAutoOpenGoal', 'smartAgentModelSelection', 'taskAgentModel', 'taskAgentReasoningEffort', 'triageAgentModel', 'triageAgentReasoningEffort', 'verifyAgentModel', 'verifyAgentReasoningEffort'],
+      'the REAL host volatileForm serves exactly the volatile fields (v0.17 added the preset-plan fields, v0.18.2 removed the auto-recommend-route input, v0.19 added customPresets, v0.34 added the direct round timeout; roles is off the panel since v0.8.4)')
     assert.equal(Object.hasOwn(hostForm.dict ?? {}, 'roles'), false, 'the host form does not serve roles any more')
     // v0.18.2: the removed auto-recommend-route field is gone from the schema
     // entirely (name assembled at runtime — zero literal occurrences here).
     const removedField = ['preset', 'Recommend', 'Model'].join('')
     assert.equal(Object.hasOwn(hostForm.dict ?? {}, removedField), false, 'v0.18.2: the removed input is off the panel')
-    for (const path of [['roundsPerSubgoal'], ['maxConcurrentRounds'], ['taskAgentModel'], ['verifyAgentModel'], ['triageAgentModel'], ['allGoalsMode'], ['hardGate'], ['inputPolicy'], ['noticePolicy'], ['taskAgentReasoningEffort'], ['verifyAgentReasoningEffort'], ['triageAgentReasoningEffort'], ['smartAgentModelSelection'], ['presetPlan'], ['presetRecommendation'], ['sidebarAutoOpenGoal'], ['sidebarAutoOpenControl']]) {
+    for (const path of [['roundsPerSubgoal'], ['maxConcurrentRounds'], ['directRoundTimeoutMs'], ['taskAgentModel'], ['verifyAgentModel'], ['triageAgentModel'], ['allGoalsMode'], ['hardGate'], ['inputPolicy'], ['noticePolicy'], ['taskAgentReasoningEffort'], ['verifyAgentReasoningEffort'], ['triageAgentReasoningEffort'], ['smartAgentModelSelection'], ['presetPlan'], ['presetRecommendation'], ['sidebarAutoOpenGoal'], ['sidebarAutoOpenControl']]) {
       assert.equal(hostSchema.isVolatilePath(Config, path), true, `host write gate accepts ${path.join('.')}`)
     }
     assert.equal(hostSchema.isVolatilePath(Config, [removedField]), false, 'v0.18.2: the removed field is gone from the schema entirely')
@@ -3050,7 +3051,7 @@ const baseArgs = (extra = {}) => ({
   const tool64 = host64.tools[0]
   const exec64 = { agent: host64.parent, signal: undefined }
 
-  const started = await tool64.execute({ action: 'start', title: '回退可见性', brief: 'b' }, exec64)
+  const started = await tool64.execute({ action: 'start', title: '回退可见性', brief: 'b', executor: 'ephemeral' }, exec64)
   engine64.runs[0].settle({
     stopReason: 'completed',
     value: {
@@ -3075,7 +3076,7 @@ const baseArgs = (extra = {}) => ({
   assert.equal(log64.fallbacks[0].trigger, 'availability-error')
 
   // No fallback → the note stays clean (no suffix regression).
-  const plain = await tool64.execute({ action: 'start', title: '无回退任务', brief: 'b' }, exec64)
+  const plain = await tool64.execute({ action: 'start', title: '无回退任务', brief: 'b', executor: 'ephemeral' }, exec64)
   engine64.runs.at(-1).settle({
     stopReason: 'completed',
     value: { round: 1, report: okReport, verdict: okVerdict, triage: okTriage, fallbacks: [] },
@@ -4095,7 +4096,7 @@ async function loadSettingsCard(formForApply) {
   }
 
   // (a) background start without brief: no own `brief` key reaches the binder.
-  const s = await tool72.execute({ action: 'start', title: '无委托书任务' }, exec72)
+  const s = await tool72.execute({ action: 'start', title: '无委托书任务', executor: 'ephemeral' }, exec72)
   assert.equal(s.started, true)
   assert.equal(Object.hasOwn(engine72.runs.at(-1).request.args, 'brief'), false,
     'briefless start: workflow args carry no own `brief` property (undefined would kill the bind)')
@@ -4106,7 +4107,7 @@ async function loadSettingsCard(formForApply) {
   await tool72.execute({ action: 'collect', goalId: s.goalId }, exec72)
 
   // (b) blocking round without brief: the same binder rule on the sync path.
-  const p = tool72.execute({ action: 'round', goalId: s.goalId }, exec72)
+  const p = tool72.execute({ action: 'round', goalId: s.goalId, executor: 'ephemeral' }, exec72)
   const before72 = engine72.runs.length
   for (let i = 0; i < 100 && engine72.runs.length === before72; i++) await new Promise((r) => setImmediate(r))
   assert.equal(Object.hasOwn(engine72.runs.at(-1).request.args, 'brief'), false,
@@ -4116,7 +4117,7 @@ async function loadSettingsCard(formForApply) {
   assert.match(out72.warning ?? '', /没有工作委托书/, 'briefless blocking round carries the warning too')
 
   // (c) control: a briefed goal still passes its brief through (test-3 invariant).
-  const c = await tool72.execute({ action: 'start', title: '有委托书任务', brief: '完整委托书' }, exec72)
+  const c = await tool72.execute({ action: 'start', title: '有委托书任务', brief: '完整委托书', executor: 'ephemeral' }, exec72)
   assert.equal(engine72.runs.at(-1).request.args.brief, '完整委托书', 'briefed goal: brief still passed through')
   assert.equal(c.warning, undefined, 'briefed launch carries no warning')
   console.log('✓ 72 brief omission: no own `brief` key in workflow args (start + blocking round); warning surfaces; briefed control intact')
@@ -4139,7 +4140,7 @@ async function loadSettingsCard(formForApply) {
     triage: { auto: [], defer: [], reject: [], human: [] },
   }
 
-  const a = await tool73.execute({ action: 'start', title: '旧任务', brief: '旧委托书内容' }, exec73)
+  const a = await tool73.execute({ action: 'start', title: '旧任务', brief: '旧委托书内容', executor: 'ephemeral' }, exec73)
   engine73.runs[0].settle({ stopReason: 'completed', value: metRound73 })
   await new Promise((r) => setImmediate(r))
   await tool73.execute({ action: 'collect', goalId: a.goalId }, exec73)
@@ -4186,7 +4187,7 @@ async function loadSettingsCard(formForApply) {
   const tool74 = host74.tools[0]
   const exec74 = { agent: host74.parent, signal: undefined }
 
-  const a = await tool74.execute({ action: 'start', title: '无委托书旧任务' }, exec74)
+  const a = await tool74.execute({ action: 'start', title: '无委托书旧任务', executor: 'ephemeral' }, exec74)
   const r = await tool74.execute({ action: 'revise', goalId: a.goalId, reason: '修正但忘了带委托书' }, exec74)
   assert.equal(r.workOrder?.present, false, 'no brief anywhere: workOrder reports absent')
   assert.match(r.warning ?? '', /没有工作委托书/, 'the briefless successor is flagged')

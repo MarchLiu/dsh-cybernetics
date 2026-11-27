@@ -16,3 +16,15 @@ scripts/round*_judgments.json
 
 # 测试/临时产物目录（用户裁定：不入库）
 artifacts/
+
+# 一次性分析/取证产物与宿主补丁工作区（不入库）
+.tmp/
+.tmp-hypatia/
+analysis-session-*.md
+effort-patch/
+issue-draft-*.md
+scripts/ledger_dump*.json
+scripts/sessions_dump*.json
+scripts/taskboard_dump*.json
+scripts/weekly*.json
+scripts/weekly*.py

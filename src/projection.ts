@@ -48,7 +48,7 @@ export interface GoalRevisionView {
 export type GoalStatus = 'running' | 'paused' | 'met' | 'cancelled' | 'superseded' | 'failed' | 'pending'
 
 /** Execution substrate (v0.6: orthogonal to depth). */
-export type GoalExecutor = 'ephemeral' | 'persistent'
+export type GoalExecutor = 'ephemeral' | 'persistent' | 'direct'
 
 /**
  * Statuses that END a goal's life. The tab's two-segment ordering puts the
@@ -79,6 +79,7 @@ export interface GoalView {
   objective: string
   status: GoalStatus
   depth: 'quick' | 'full'
+  /** Substrate chip; v0.35: an unset executor projects as 'direct' (the default). */
   executor: GoalExecutor
   /**
    * Name of the durable Agent Teams teammate executing this goal (v0.6
@@ -265,7 +266,11 @@ function normalizeGoal(goal: GoalView): GoalView {
     objective: typeof goal.objective === 'string' ? goal.objective : '',
     status: goal.status,
     depth: goal.depth === 'quick' ? 'quick' : 'full',
-    executor: goal.executor === 'persistent' ? 'persistent' : 'ephemeral',
+    // v0.35: unset resolves to 'direct' — the default substrate the next
+    // round will actually run; an explicit 'ephemeral' stays labeled as such.
+    executor: goal.executor === 'persistent' || goal.executor === 'direct' || goal.executor === 'ephemeral'
+      ? goal.executor
+      : 'direct',
     ...(typeof goal.memberName === 'string' && goal.memberName.length > 0
       ? { memberName: goal.memberName }
       : {}),
@@ -351,7 +356,11 @@ function toGoalView(loop: LoopState, now: number): GoalView {
     objective: loop.objective ?? '',
     status: statusOf(loop),
     depth: loop.depth === 'quick' ? 'quick' : 'full',
-    executor: loop.executor === 'persistent' ? 'persistent' : 'ephemeral',
+    // v0.35: unset resolves to 'direct' — the default substrate (see
+    // normalizeGoal); explicit values pass through verbatim.
+    executor: loop.executor === 'persistent' || loop.executor === 'direct' || loop.executor === 'ephemeral'
+      ? loop.executor
+      : 'direct',
     ...(loop.memberName ? { memberName: loop.memberName } : {}),
     round: Number.isFinite(loop.round) ? loop.round : 0,
     ...(loop.subgoal ? { subgoal: loop.subgoal } : {}),

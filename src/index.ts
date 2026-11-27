@@ -24,16 +24,17 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, rename, writeFile, appendFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import z from '@deepseek-ai/schemastery'
 import {
-  STATE_DIR, createGoal, decideAbort, extractRevisionSource, foldRound, normalizeRevisionSource, parseAgentModelSpec, roundLogPath, runRound, sanitizeReasoningEffort, startRound, supersedeGoal, writeRevisionLog,
+  STATE_DIR, createGoal, decideAbort, extractRevisionSource, findInterruptedJournals, foldRound, normalizeRevisionSource, parseAgentModelSpec, readActiveInstance, roundJournalPath, roundLogPath, runRound, sanitizeReasoningEffort, startRound, supersedeGoal, writeActiveInstance, writeRevisionLog, writeRoundJournal,
 } from './controller.ts'
 import type {
-  AgentsModelAudit, ControllerConfig, ControllerDecision, LoopState, ResumableReason, RoundResult, RolesConfig,
+  AgentsModelAudit, ControllerConfig, ControllerDecision, LoopState, ResumableReason, RoundJournal, RoundResult, RolesConfig,
 } from './controller.ts'
 import { startTeamRound, teamExecutorAvailable, teamExecutorUnavailableError } from './executor.ts'
+import { startDirectRound, directExecutorUnavailableError } from './direct-executor.ts'
 import { computeSmartSelection, probeCatalogOptions, sessionRouteOf } from './modelSelection.ts'
 import type { SmartSelectionAudit } from './modelSelection.ts'
 import {
@@ -46,8 +47,9 @@ import { linkRunToGoal, noteWorkflowAgent, setBoardSource, unlinkRun } from './a
 import { cyberneticsGoalsProjection, goalsFromBoard, publishGoals, setPublishDebugRoot, appendModeRecord } from './projection.ts'
 import {
   ROLES_EVENT_TYPE, clearSessionRolesOverride, cyberneticsSessionPlanProjection, formatSessionRolesOverride,
-  getSessionRolesOverride, mergeSessionRolesOverride, peekSessionAutoPending, sessionRolesKeyOf,
+  getSessionRolesOverride, peekSessionAutoPending, sessionRolesKeyOf,
   setSessionAutoPending, setSessionRolesOverride, takeSessionAutoPending,
+  pinnedRoles, projectedSessionRolesOverride, snapshotGlobalRoles,
 } from './sessionRoles.ts'
 import {
   MODE_EVENT_TYPE, MODE_LEGACY_EVENT_TYPE, cyberneticsModeProjection, effectiveEnabled, modeOverrideOf, planWanted,
@@ -218,6 +220,13 @@ export interface Config extends ControllerConfig {
    * are in flight, protecting the host from parallel-agent storms.
    */
   maxConcurrentRounds?: number
+  /**
+   * v0.34: direct-executor round-level wall-clock timeout in milliseconds
+   * (default 0 = off). Mirrors the volatile schema field of the same name;
+   * only the 'direct' substrate consumes it (see ControllerConfig.roundTimeoutMs
+   * — the controller-facing name this value is folded into per round start).
+   */
+  directRoundTimeoutMs?: number
 }
 
 // Under the host's 0.1.7 settings model, an exported schemastery `Config`
@@ -361,6 +370,14 @@ export const Config = z.object({
    */
   maxConcurrentRounds: z.number().default(0).volatile().description('全局并行轮数上限（缺省 0 = 不限）：在跑轮数达到上限时拒绝启动新一轮，防止并行风暴。保存后即时生效，无需重载。'),
   /**
+   * v0.34: direct-executor round-level wall-clock timeout in milliseconds
+   * (default 0 = off — the pre-v0.34 behavior). Only the 'direct' substrate
+   * consumes it: on expiry the round's AbortController fires (in-flight
+   * activations settle 'aborted'), no further children start, and the round
+   * folds to a failed value naming this knob. Volatile: read per round start.
+   */
+  directRoundTimeoutMs: z.number().default(0).volatile().description('direct 执行器轮级超时（毫秒，缺省 0 = 不启用）：超时后中止在跑子代理并把本轮记为失败（指向该配置项）；仅对 executor "direct" 的轮生效。保存后下一轮 goal 即生效，无需重载。'),
+  /**
    * Hard control gate (default false since v0.8.11: opt-in). Volatile (v0.8.10): the settings
    * card exposes a live toggle; on loader/volatile-update apply() disposes or
    * (re)installs the gate wiring (assemble waterfall + tools/pre-execute deny
@@ -478,6 +495,241 @@ interface RunningRound {
 }
 const running = new Map<string, RunningRound>()
 
+/**
+ * v0.36 durability: birth timestamp of THIS plugin module instance. A hot
+ * reload re-imports the module (fresh epoch); journals written by the previous
+ * instance carry its epoch, so reconciliation can tell "launched before the
+ * reload" from "launched by the current instance". Purely informational —
+ * reconciliation never trusts a live handle anyway (the running map is).
+ */
+export const INSTANCE_EPOCH = Date.now()
+
+/**
+ * Process-local incarnation counter of THIS plugin module instance. A hot
+ * reload is a module re-import inside the SAME process, so a counter kept on
+ * `globalThis` is the only tiebreak that preserves actual load order when two
+ * imports share one Date.now millisecond (a random token cannot — lexicographic
+ * order is stable but orthogonal to time, which made the first v0.37 draft
+ * invert the fence with ~50% probability in that window). The counter is
+ * meaningful only against claims written by the same pid; cross-process
+ * ordering still falls back to the epoch and then to conservative tie
+ * behavior below.
+ */
+export const INSTANCE_SEQUENCE = (() => {
+  const key = Symbol.for('dsh-cybernetics.instance-sequence')
+  const store = globalThis as unknown as Record<symbol, unknown>
+  const previous = typeof store[key] === 'number' && Number.isFinite(store[key] as number) ? store[key] as number : 0
+  const next = previous + 1
+  store[key] = next
+  return next
+})()
+
+// --- v0.37 active-instance epoch guard (durability slice 3: zombie fence) ---
+// The pre-v0.37 corruption: a hot reload re-imports this module inside the
+// SAME host process. The old module instance's in-flight closures (the
+// round-settle continuation, the decision-path background fold) keep running
+// as ZOMBIES, while the new instance reconciles the interrupted rounds
+// (paused + 'interrupted', journal pointer) and restarts them. The zombie then
+// settled its round and folded straight through the new instance's corrected
+// state — writing round-*.json records, deleting the salvage journal,
+// overwriting the corrected board snapshot with its stale map, and even
+// launching a parallel round N+1 racing the restart (all three file classes
+// under .cybernetics). instanceEpoch was written into the journal since v0.36
+// but NOTHING ever read it back as a fence.
+//
+// The fence: exactly one module instance per workspace claims
+// `.cybernetics/active-instance.json` (write-once-per-instance-after-success,
+// recency-ordered: the strictly newer instance always wins); every durability
+// write path resolves the claim before touching the disk. Positive evidence
+// that a NEWER instance owns the claim = "this module instance is the zombie"
+// → the write is suppressed and the path degrades to pure memory + optional
+// notices. A missing/corrupt/unwritable claim FAILS OPEN (the pre-v0.37
+// behavior) — observability degradation must never freeze a healthy single
+// instance, matching the journal/snapshot durability contract.
+
+/**
+ * Collision-free identity of THIS plugin module instance. INSTANCE_EPOCH
+ * (Date.now) stays the human-readable birth timestamp and INSTANCE_SEQUENCE the
+ * same-process ordering evidence; the token is the collision-free ownership
+ * identity that tells "my claim" from any foreign one.
+ */
+export const INSTANCE_TOKEN = randomUUID()
+
+/**
+ * Workspace roots this instance has SUCCESSFULLY claimed. The claim is
+ * write-once-per-instance-after-success: re-writing after a successful claim
+ * would let a zombie steal the claim BACK from the live instance (inverting
+ * the fence), so a successful claim is never repeated — even if the file
+ * later goes missing (a deleted claim file degrades the guard to fail-open
+ * for everyone, never to a claim war). A FAILED first claim (read-only
+ * workspace, transient IO) does NOT mark the root: the next tool execution
+ * retries — but only after re-checking the file, so a retry that would
+ * overwrite a NEWER instance's claim is refused instead (see
+ * claimActiveInstance).
+ */
+const claimedRoots = new Set<string>()
+
+/**
+ * Throttle for claim retries and opportunistic claims (the inbox listener
+ * fires on every message — writing the claim file per message would churn).
+ * At most one claim attempt per root per 30 seconds.
+ */
+const claimAttempts = new Map<string, number>()
+const CLAIM_ATTEMPT_INTERVAL_MS = 30_000
+
+/**
+ * In-flight claim attempts by root. The tool path AWAITS the claim (see the
+ * execute call site) so the post-reload unclaimed window is as short as the
+ * filesystem allows; without this map an opportunistic inbox claim already in
+ * flight would make the tool path return early on the 30s throttle and lose
+ * exactly that synchronization. Concurrent callers therefore share one attempt.
+ */
+const claimInflight = new Map<string, Promise<void>>()
+
+/**
+ * Process-global per-root claim mutex. Distinct module instances do not share
+ * this file's `claimInflight` map, but a hot reload is exactly several module
+ * instances inside one process; without a shared serialization point two
+ * first claims can interleave as read(A) → read(B) → write(B) → write(A) and
+ * the OLDER instance would win by landing last. The mutex makes every
+ * read-before-write claim atomic within the process. Cross-process writers
+ * cannot share it — that residual distributed-systems limitation is why the
+ * fence deliberately fails closed instead of pretending to be a lock manager.
+ */
+const CLAIM_LOCKS_KEY = Symbol.for('dsh-cybernetics.active-instance-claim-locks')
+type ClaimLockStore = Map<string, Promise<void>>
+function claimLockStore(): ClaimLockStore {
+  const store = globalThis as unknown as Record<symbol, unknown>
+  const existing = store[CLAIM_LOCKS_KEY]
+  if (existing instanceof Map) return existing as ClaimLockStore
+  const created: ClaimLockStore = new Map()
+  store[CLAIM_LOCKS_KEY] = created
+  return created
+}
+async function withActiveInstanceClaimLock<T>(root: string, fn: () => Promise<T>): Promise<T> {
+  const locks = claimLockStore()
+  const previous = locks.get(root) ?? Promise.resolve()
+  const run = previous.catch(() => {}).then(fn)
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  locks.set(root, tail)
+  try {
+    return await run
+  } finally {
+    if (locks.get(root) === tail) locks.delete(root)
+  }
+}
+
+/**
+ * Negative cache: roots where this instance already discovered it is the
+ * zombie. Monotonic-safe because the claim file can never flip back to this
+ * instance's token: the winner never rewrites (write-once) and any newer
+ * instance overwrites with ITS OWN token, never this one's. Skipping the
+ * re-read keeps zombie background churn cheap; a healthy instance never
+ * enters this set, so its writes always re-verify.
+ */
+const zombieRoots = new Set<string>()
+
+/**
+ * The single ordering rule every fence decision shares. The newer module
+ * instance MUST win the workspace — the reload exists to replace the old
+ * instance. Ordering evidence is applied in decreasing strength:
+ *   1. same token → trivially "mine";
+ *   2. same pid + both incarnation counters present → the larger counter is
+ *      unambiguously newer (module evaluation order inside one process, immune
+ *      to same-millisecond loads and small clock adjustments);
+ *   3. different epochs → the larger birth epoch wins (cross-process/restart);
+ *   4. an otherwise unorderable same-epoch foreign claim → the claim already
+ *      on disk wins. This conservative tie rule prefers one stable owner over
+ *      a random token inversion: two processes loaded inside one millisecond
+ *      cannot be ordered by evidence either side possesses, and the pre-v0.37
+ *      random-token rule had a 50% inversion probability.
+ */
+function thisInstanceWinsOver(claim: { instanceToken: string; epoch: number; instanceSeq?: number; pid?: number }): boolean {
+  if (claim.instanceToken === INSTANCE_TOKEN) return true
+  if (claim.pid === process.pid && typeof claim.instanceSeq === 'number' && claim.instanceSeq !== INSTANCE_SEQUENCE) {
+    return INSTANCE_SEQUENCE > claim.instanceSeq
+  }
+  if (claim.epoch !== INSTANCE_EPOCH) return INSTANCE_EPOCH > claim.epoch
+  return false
+}
+
+/**
+ * Claim the workspace for this module instance (idempotent, awaited).
+ * Errors are swallowed by writeActiveInstance — a read-only workspace simply
+ * never gets a claim file and every write path fails open exactly as before
+ * v0.37. Called lazily: at the top of every tool execution for the resolved
+ * root, and opportunistically from the inbox listener (which shrinks the
+ * post-reload claim window while sessions are still active).
+ *
+ * Anti-inversion rule: a first/retry claim reads the file BEFORE writing.
+ * When it names a different token and this instance does not win the recency
+ * comparison, the instance self-marks as zombie and NEVER writes — otherwise
+ * a zombie whose initial claim failed could overwrite the live instance's
+ * claim on retry and invert the whole fence.
+ */
+async function claimActiveInstance(root: string): Promise<void> {
+  if (typeof root !== 'string' || root.length === 0) return
+  // Hardening unique to the claim path: unlike the journal/snapshot writes
+  // (which only fire when a round genuinely runs), the claim fires on EVERY
+  // tool execution — including a bare 'list'. A placeholder or relative root
+  // (a misconfigured session, an unresolved workspace) must never mkdir its
+  // way into the process cwd; such a workspace simply never gets a claim and
+  // every write path keeps failing open exactly as before v0.37.
+  if (!isAbsolute(root)) return
+  if (claimedRoots.has(root)) return
+  if (zombieRoots.has(root)) return
+  const inflight = claimInflight.get(root)
+  if (inflight !== undefined) return inflight
+  const now = Date.now()
+  const lastAttempt = claimAttempts.get(root) ?? 0
+  if (now - lastAttempt < CLAIM_ATTEMPT_INTERVAL_MS) return
+  claimAttempts.set(root, now)
+  const attempt = withActiveInstanceClaimLock(root, async (): Promise<void> => {
+    const existing = await readActiveInstance(root)
+    if (existing !== undefined && existing.instanceToken !== INSTANCE_TOKEN && !thisInstanceWinsOver(existing)) {
+      zombieRoots.add(root)
+      return
+    }
+    const written = await writeActiveInstance(root, { instanceToken: INSTANCE_TOKEN, epoch: INSTANCE_EPOCH, instanceSeq: INSTANCE_SEQUENCE })
+    if (written !== undefined) claimedRoots.add(root)
+  })
+  claimInflight.set(root, attempt)
+  try {
+    await attempt
+  } finally {
+    if (claimInflight.get(root) === attempt) claimInflight.delete(root)
+  }
+}
+
+/**
+ * Whether this module instance may write durability state under `root`.
+ * False only on positive evidence: the claim file names a NEWER instance
+ * (this one lost the recency ordering — it is the zombie). An older
+ * instance's stale claim does NOT freeze this instance: it means this
+ * instance's own claim write has not landed yet (a transient failure
+ * window), and suppressing the rightful owner's writes would be worse than
+ * the pre-v0.37 race the window degenerates to. Everything else — no claim
+ * file, corrupt claim, unreadable directory — is fail-open true, preserving
+ * the pre-v0.37 behavior for the healthy path.
+ */
+async function diskWritesAllowed(root: string): Promise<boolean> {
+  if (typeof root !== 'string' || root.length === 0) return true
+  if (zombieRoots.has(root)) return false
+  const claim = await readActiveInstance(root)
+  if (claim === undefined) return true
+  if (thisInstanceWinsOver(claim)) return true
+  zombieRoots.add(root)
+  return false
+}
+
+/** Test/audit visibility: whether this instance already knows it is the zombie for a root. */
+export function isZombieForRoot(root: string): boolean {
+  return zombieRoots.has(root)
+}
+
 /** Dispose a run at most once; disposal is best-effort observability cleanup. */
 async function disposeOnce(handle: RunningRound): Promise<void> {
   if (handle.disposed) return
@@ -517,7 +769,7 @@ export interface BoardFile {
 
 const BOARD_STATUSES: ReadonlySet<string> = new Set(['running', 'paused', 'met', 'cancelled', 'superseded'])
 const PAUSE_REASONS: ReadonlySet<string> = new Set([
-  'goal-questionable', 'human-input', 'round-cap', 'failed', 'no-goal', 'met',
+  'goal-questionable', 'human-input', 'round-cap', 'failed', 'no-goal', 'met', 'interrupted',
 ])
 const UNSAFE_FILENAME = /[^a-zA-Z0-9._-]/g
 
@@ -551,7 +803,7 @@ function restoreLoop(raw: unknown): LoopState | undefined {
   if (typeof g.objective === 'string') loop.objective = g.objective
   if (typeof g.brief === 'string') loop.brief = g.brief
   if (g.depth === 'quick' || g.depth === 'full') loop.depth = g.depth
-  if (g.executor === 'ephemeral' || g.executor === 'persistent') loop.executor = g.executor
+  if (g.executor === 'ephemeral' || g.executor === 'persistent' || g.executor === 'direct') loop.executor = g.executor
   if (typeof g.memberName === 'string' && g.memberName.length > 0) loop.memberName = g.memberName
   if (typeof g.status === 'string' && BOARD_STATUSES.has(g.status)) loop.status = g.status as LoopState['status']
   if (g.paused !== null && typeof g.paused === 'object' && !Array.isArray(g.paused)) {
@@ -700,9 +952,14 @@ yourself — you manage goals and the task agents that execute them. Classify ea
   detailed enough for it to finish the work unaided. One session supports multiple concurrent goals.
 - EXECUTOR (new): pass executor 'persistent' for goals whose rounds should accumulate context across
   iterations (multi-turn analysis by a durable teammate — the member keeps its identity and findings
-  while you keep the dialogue). Default 'ephemeral' runs each round as fresh workflow subagents, which
-  is right for one-shot work and changes. Persistent rounds still verify (full depth) through ephemeral
-  verifiers, so verification never inherits the task narrative.
+  while you keep the dialogue). v0.35: the DEFAULT executor is 'direct' — host-side startActivation
+  orchestration that passes reasoningEffort/maxTokens/agentPreset natively (unlike the workflow
+  agent() whitelist, which silently drops them); you never need to pass executor for this. Explicit
+  executor 'ephemeral' is the WORKFLOW ESCAPE HATCH: fresh workflow subagents per round, for when the
+  direct seam misbehaves on a given host. Persistent rounds still verify (full depth) through
+  ephemeral verifiers, so verification never inherits the task narrative. If rounds fail on the
+  direct path, retry the goal with executor 'ephemeral' or ask the user to disable cybernetics mode
+  for troubleshooting.
 - CORRECTION to an existing task → an APPEND-ONLY goal revision: call action 'revise' with the old goalId, a
   required reason, the new objective when the goal itself changed (omit it to inherit), and optionally a new
   title / depth / executor. 'revise' creates a NEW goal (parentGoalId = old goal) and starts its first round;
@@ -1944,6 +2201,18 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
     if (agent?.session?.header?.parentSession !== undefined) return
     // Non-cybernetics sessions: zero intervention, native behavior preserved.
     if (!enabledFor(agent.session)) return
+    // v0.37 zombie fence: opportunistic claim — any message activity in an
+    // enabled session proves the workspace is live, and claiming HERE (not
+    // only at the next tool execution) shrinks the post-reload window where
+    // a zombie could still pass the fence. Throttled inside
+    // claimActiveInstance (≤1 attempt per 30s per root), fire-and-forget so
+    // input handling never blocks on a filesystem write.
+    try {
+      const claimRoot = ctx.workingDirectory?.get?.(agent.session)
+      if (typeof claimRoot === 'string' && claimRoot.length > 0) {
+        void claimActiveInstance(claimRoot).catch(() => { /* best-effort */ })
+      }
+    } catch { /* workingDirectory service may be absent on exotic hosts */ }
     // Act only on messages this deployment relocates: user prompts under
     // inputPolicy='insert' (outer-loop control insertion, v0.9.0), our own
     // inner-loop round-settled notices under noticePolicy='insert' (v0.13.0,
@@ -2330,8 +2599,12 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         },
         executor: {
           type: 'string',
-          enum: ['ephemeral', 'persistent'],
-          description: 'revise：新 goal 的执行者基质，缺省继承旧 goal（当前均为 ephemeral）。',
+          enum: ['ephemeral', 'persistent', 'direct'],
+          description:
+            '执行者基质（三值可选，缺省 = direct）。direct（v0.35 起为默认）：宿主侧 startActivation 直接编排 task/verify/triage——' +
+            'reasoningEffort/maxTokens/agentPreset 原生透传，宿主缺少能力时 loud 报错（不静默降级）。' +
+            'ephemeral = workflow 逃生通道（每轮全新 workflow 子代理，direct seam 异常时改用它排障，或让用户关闭 cybernetics 模式）。' +
+            'revise 场景缺省继承旧 goal 的值；persistent 仍需显式指定（Agent Teams teammate）。',
         },
       },
     },
@@ -2405,7 +2678,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       note?: string
       objective?: string
       abortPrevious?: boolean
-      executor?: 'ephemeral' | 'persistent'
+      executor?: 'ephemeral' | 'persistent' | 'direct'
       source?: { sessionId?: unknown; fromSeq?: unknown; toSeq?: unknown }
     }, exec: any) {
       requireFields(args as Record<string, unknown>, [])
@@ -2421,6 +2694,19 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       // watchdog only counts driver rounds that produced nothing.
       stallStreaks.delete(parent)
 
+      // v0.37 zombie-instance fence: claim this workspace for THIS module
+      // instance and AWAIT the attempt before any reconciliation/publish path
+      // runs. The guard verdict elsewhere comes from READING the claim file,
+      // so making the first claim land before the first board write genuinely
+      // shrinks the post-reload window in which a zombie settle could still
+      // pass the fence. The cost is bounded: after a successful claim
+      // `claimedRoots` makes later executions return synchronously, and an
+      // opportunistic inbox claim already in flight is shared through
+      // `claimInflight` instead of defeating this synchronization through the
+      // retry throttle. writeActiveInstance itself never throws — a read-only
+      // workspace still degrades to the pre-v0.37 fail-open behavior.
+      await claimActiveInstance(root)
+
       const sessionId = typeof parent.session?.id === 'string' && parent.session.id.length > 0
         ? parent.session.id
         : undefined
@@ -2434,6 +2720,13 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       // Then snapshot the same board to `<workspace>/.cybernetics/board-<id>.json`
       // so a restarted controller can rehydrate it (see loadBoardFile).
       const publishBoard = async (): Promise<void> => {
+        // v0.37 zombie fence: a zombie instance's board map is STALE (it never
+        // saw the new instance's interrupted reconciliation), so publishing it
+        // — either as the projection event or as the snapshot file — reverts
+        // exactly the correction the fence exists to protect. Suppress the
+        // whole publish (both channels) when the workspace claim names a newer
+        // instance; memory-only state still updates so notices stay truthful.
+        if (!(await diskWritesAllowed(root))) return
         // The workspace root is authoritative here (the working-directory
         // service resolved it); hand it to the projection so the one-shot
         // host-copy resolution record lands in `<workspace>/.cybernetics/`
@@ -2453,7 +2746,51 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         const restored = await loadBoardFile(root, sessionId)
         if (restored !== undefined && restored.length > 0) {
           for (const restoredLoop of restored) {
-            if (restoredLoop.goalId !== undefined) board.set(restoredLoop.goalId, restoredLoop)
+            if (restoredLoop.goalId === undefined) continue
+            // v0.34 crash guard + v0.36 durability slice 2 (reconciliation):
+            // restore only runs in a FRESH process (the memory board was
+            // empty), so a restored row still marked 'running' is by
+            // construction a round that died mid-flight with the old process —
+            // its handle and any direct activations are unreachable from
+            // here. Mark that honestly (paused + reason) instead of leaving a
+            // forever-'running' chip; driving the goal again just works (the
+            // round action does not read this status). v0.36: the pause reason
+            // is now 'interrupted' and — when the launch journal survived —
+            // the note names the journal path so the round stays salvageable
+            // instead of just diagnosable. This also repairs historical fake
+            // 'running' rows (e.g. goals interrupted before v0.34): the first
+            // restore after upgrade corrects them.
+            // Live-handle guard: reconciliation pronounces death only for
+            // rounds this instance cannot reach. The running map is empty by
+            // construction after a real reload, but a same-process session
+            // object recreation (host re-resolution without a module reload)
+            // can rehydrate WHILE the handle is genuinely live — that round
+            // is in flight, not interrupted.
+            if (restoredLoop.status === 'running' && !running.has(restoredLoop.goalId)) {
+              const journals = await findInterruptedJournals(root, restoredLoop.goalId)
+              const latestJournal = journals.at(-1)
+              restoredLoop.status = 'paused'
+              // v0.36 round retirement: the interrupted round's number is
+              // burned. `loop.round` counts only FOLDED rounds, so without
+              // this bump the restart would reuse the interrupted round's
+              // number and its journal write would overwrite the orphaned
+              // journal — destroying the very salvage evidence the note below
+              // points at. Retiring the number keeps the orphaned journal on
+              // disk as permanent audit debris and makes round numbers
+              // monotonic across interruptions. (No-journal rows need no
+              // bump: the in-flight round was loop.round+1 and reusing its
+              // number overwrites nothing — no journal exists.)
+              if (latestJournal !== undefined && latestJournal.round > restoredLoop.round) {
+                restoredLoop.round = latestJournal.round
+              }
+              restoredLoop.paused = {
+                reason: 'interrupted',
+                note: latestJournal !== undefined
+                  ? `宿主重启/插件重载：第 ${latestJournal.round} 轮在内存态丢失时中断，任务代理可能已完成但结果不可达；journal 在 ${latestJournal.journalPath}（含启动配置与委托书，可供人工核对）。确认无并行写入后可用 action "round" 重开本轮`
+                  : '宿主重启/插件重载：上一轮随进程内存态丢失（round 记录未折叠落盘，无 journal 可 salvage——该轮启动于 v0.36 之前或 journal 写入失败），残留子代理已无法从这里清理；确认无并行写入后可用 action "round" 重开本轮',
+              }
+            }
+            board.set(restoredLoop.goalId, restoredLoop)
           }
           await publishBoard()
         }
@@ -2466,7 +2803,13 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
             goalId: g.goalId, title: g.title, objective: g.objective, status: g.status ?? 'paused',
             running: running.has(g.goalId!), round: g.round, subgoal: g.subgoal,
             depth: g.depth ?? 'full',
-            executor: g.executor ?? 'ephemeral',
+            // v0.35: unset resolves to 'direct' — the display must name the
+            // substrate the next round will actually run on.
+            executor: g.executor ?? 'direct',
+            // v0.36 durability: a goal whose round died with the previous
+            // plugin instance is visible at a glance (⚠️ interrupted) instead
+            // of looking like any other paused goal.
+            ...(g.paused?.reason === 'interrupted' ? { interrupted: true, pausedNote: g.paused.note } : {}),
             ...(g.memberName ? { memberName: g.memberName } : {}),
             ...(g.parentGoalId ? { parentGoalId: g.parentGoalId } : {}),
             ...(g.supersededBy ? { supersededBy: g.supersededBy } : {}),
@@ -2632,8 +2975,25 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       // and per field, so uncovered roles/fields keep the global value and a
       // session without `use` behaves exactly as before. In-memory only; the
       // global fields (and the settings card) are never read-modified here.
-      const sessionOverride = getSessionRolesOverride(sessionRolesKeyOf(parent))
-      const effectiveRoleOverrides = mergeSessionRolesOverride(roleOverrides, sessionOverride)
+      // v0.38 pinning: the session's plan is resolved from the in-memory
+      // store, then the replayed projection record (survives reloads), and
+      // only when neither exists is the CURRENT global configuration
+      // snapshotted and pinned (= entry-time default). From then on the
+      // global fields / smart toggle no longer reach this session; `use` is
+      // the only way to change the pin.
+      const parentKey = sessionRolesKeyOf(parent)
+      let sessionOverride = getSessionRolesOverride(parentKey) ?? projectedSessionRolesOverride(ctx, parent.session)
+      if (sessionOverride === undefined) {
+        sessionOverride = snapshotGlobalRoles(
+          roleOverrides,
+          readConfigField(config.smartAgentModelSelection, false) === true,
+          readConfigField(config.presetPlan, ''),
+        )
+        try { appendModeRecord(parent.session, ROLES_EVENT_TYPE, { override: sessionOverride }) } catch { /* pin stays in memory */ }
+      }
+      setSessionRolesOverride(parentKey, sessionOverride)
+      const pinnedSmart = sessionOverride.smart === true
+      const effectiveRoleOverrides = pinnedRoles(roleOverrides, sessionOverride)
 
       // The session's durable objective, as a classification-input fallback
       // for targets that carry none (v0.16 smart selection reads it).
@@ -2645,6 +3005,13 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         // falls back to the controller's built-in default).
         roundsPerSubgoal: Math.max(1, Math.floor(readConfigField(config.roundsPerSubgoal, 3))),
         roles: effectiveRoleOverrides,
+        // v0.34: direct-only round timeout (ms). 0/absent = off, and the key
+        // stays out of the config object entirely so a round file never shows
+        // a phantom "timeout: 0".
+        ...((() => {
+          const raw = Math.floor(readConfigField(config.directRoundTimeoutMs, 0))
+          return Number.isFinite(raw) && raw > 0 ? { roundTimeoutMs: raw } : {}
+        })()),
       }
       /**
        * v0.16 smart agent model selection — per LAUNCH, not per call. A
@@ -2662,7 +3029,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
        * the fallback recorded. Feature off → controllerConfig verbatim.
        */
       const roundConfigFor = async (target: LoopState): Promise<ControllerConfig> => {
-        if (readConfigField(config.smartAgentModelSelection, false) !== true) return controllerConfig
+        if (!pinnedSmart) return controllerConfig
         try {
           const text = [
             target.brief, target.subgoal, target.objective ?? objective,
@@ -2671,7 +3038,10 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
           const { overrides, audit } = computeSmartSelection({
             text,
             depth: target.depth ?? 'full',
-            executor: target.executor ?? 'ephemeral',
+            // v0.35: unset executor classifies as 'direct' (the default
+            // substrate); smart selection treats direct exactly like the old
+            // ephemeral default — only 'persistent' forces the task-row skip.
+            executor: target.executor ?? 'direct',
             taskRoleKey: target.role ?? 'default',
             explicit: effectiveRoleOverrides,
             options: catalog.options,
@@ -2749,10 +3119,13 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       }
 
       /**
-       * Start one round on the goal's chosen substrate. Ephemeral (default) is
-       * the v0.5 workflow run; persistent uses an Agent Teams teammate that
-       * survives across rounds. Both return the same run-like handle, so the
-       * async/blocking/cancel paths below stay substrate-agnostic.
+       * Start one round on the goal's chosen substrate. v0.35: 'direct'
+       * (host-side startActivation orchestration) is the DEFAULT substrate —
+       * an unset executor resolves here; an explicit 'ephemeral' is the
+       * workflow escape hatch and still runs the v0.5 workflow script.
+       * persistent uses an Agent Teams teammate that survives across rounds.
+       * All three return the same run-like handle, so the async/blocking/
+       * cancel paths below stay substrate-agnostic.
        */
       const startAnyRound = async (target: LoopState, signal?: AbortSignal): Promise<any> => {
         // v0.16: the round config (roles + smart-selection audit) is derived
@@ -2766,6 +3139,23 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
           if (!teamExecutorAvailable(ctx)) throw teamExecutorUnavailableError()
           const teamHandle = await startTeamRound(ctx, parent, target, roundConfig, signal)
           return { ...teamHandle, config: roundConfig }
+        }
+        // v0.35 default flip: unset AND explicit 'direct' both take the direct
+        // substrate; only an explicit 'ephemeral' falls through to the
+        // workflow path below (the escape hatch, preserved verbatim).
+        if (target.executor === 'direct' || target.executor === undefined) {
+          // v0.33 direct substrate: host-side startActivation orchestration.
+          // Capability preflight inside startDirectRound fails LOUDLY (pointed
+          // error naming the missing capability and the ephemeral fallback) —
+          // a direct round never silently drops reasoningEffort/agentPreset
+          // the way the workflow agent() whitelist did.
+          try {
+            const directHandle = await startDirectRound(ctx, parent, target, roundConfig, signal)
+            return { ...directHandle, config: roundConfig }
+          } catch (error) {
+            if (error instanceof Error && error.message.startsWith('cybernetics: executor "direct"')) throw error
+            throw directExecutorUnavailableError(error instanceof Error ? error.message : String(error))
+          }
         }
         const started = await startRound(engine, parent, root, target, roundConfig, { objective: target.objective ?? '' }, signal)
         // v0.14 goal-agent tracking: correlate this run with the goal so the
@@ -2789,6 +3179,18 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       const launchBackground = async (target: LoopState): Promise<{ round: number }> => {
         const blocked = concurrentCapError()
         if (blocked) throw new Error(blocked)
+        // v0.37 zombie fence: launching writes durability state (the journal)
+        // and starts real agents — a zombie must never do either. Belt and
+        // braces: the settle-continuation path already bails before reaching
+        // here, and user-driven start/revise on a live instance passes
+        // trivially; this is the hard stop for any residual path.
+        if (!(await diskWritesAllowed(root))) {
+          throw new Error(
+            `cybernetics: this plugin instance is no longer the active instance for this workspace ` +
+            `(a hot reload superseded it) — refusing to launch a background round from the zombie instance. ` +
+            `Retry through the current instance.`,
+          )
+        }
         const controller = new AbortController()
         if (exec.signal) {
           if (exec.signal.aborted) controller.abort()
@@ -2798,6 +3200,36 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         const round = started.round as number
         const handle: RunningRound = { goalId: target.goalId!, round, parent, root, loop: target, config: (started.config as ControllerConfig) ?? controllerConfig, run: started }
         running.set(target.goalId!, handle)
+        // v0.36 durability slice 1: the journal is the round's launch-time
+        // durable trace — written IMMEDIATELY after the handle lands, so a hot
+        // reload / host restart leaves evidence the reconciliation scan can
+        // mark 'interrupted' with (pre-v0.36: the handle was memory-only and
+        // the loss was silent). Best-effort: journal failure never fails the
+        // launch. foldRound removes it once the official round record lands.
+        const journalRoles: RoundJournal['config'] = {
+          roles: Object.fromEntries(
+            Object.entries(handle.config.roles ?? {}).map(([roleKey, spec]) => [roleKey, {
+              ...(spec?.provider !== undefined ? { provider: spec.provider } : {}),
+              ...(spec?.model !== undefined ? { model: spec.model } : {}),
+              ...(spec?.reasoningEffort !== undefined ? { reasoningEffort: spec.reasoningEffort } : {}),
+            }]),
+          ),
+        }
+        void writeRoundJournal(root, {
+          goalId: target.goalId!,
+          round,
+          startedAt: Date.now(),
+          executor: target.executor ?? 'direct',
+          subgoal: target.subgoal,
+          ...(typeof target.brief === 'string' && target.brief.length > 0 ? { brief: target.brief.slice(0, 500) } : {}),
+          config: journalRoles,
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          instanceEpoch: INSTANCE_EPOCH,
+          // v0.37: forensic copy of the guard identity — reconciliation can
+          // correlate an orphaned journal with the claim file that superseded
+          // it (the guard verdict itself never reads this field).
+          instanceToken: INSTANCE_TOKEN,
+        })
         // v0.29.0: visible to the stall watchdog — a goal with a round in
         // flight is working, not stalled (the driver legitimately wakes the
         // session agent for "background round still running" turns).
@@ -2850,6 +3282,30 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         const loop = handle.loop
         handle.folding = true
         try {
+          // v0.37 zombie fence (durability slice 3): before folding ANYTHING,
+          // check whether this module instance still owns the workspace's
+          // durability writes. A hot reload re-imports the module and the new
+          // instance claims active-instance.json, reconciles the interrupted
+          // round (paused + journal salvage pointer) and may already have
+          // restarted it. If this settle continuation belongs to the OLD
+          // instance, folding here would write a competing round record,
+          // delete the salvage journal, overwrite the corrected board
+          // snapshot with this instance's stale map, and — on a 'continue'
+          // decision — launch a parallel round N+1 racing the restart. The
+          // zombie therefore degrades to a strict no-op on disk: the settled
+          // value stays in memory only (unreachable, exactly like the
+          // pre-v0.37 loss this instance's reconcile already reports), the
+          // run handle is released, and ONE legacy notice still goes out so
+          // the session agent is nudged to collect — where the live
+          // instance's interrupted/journal error explains what happened.
+          if (!(await diskWritesAllowed(handle.root))) {
+            if (running.get(loop.goalId!) === handle) {
+              running.delete(loop.goalId!)
+              await disposeOnce(handle)
+            }
+            if (!silent) notifyRoundSettled(parent, loop, handle.round, 'insert')
+            return
+          }
           const { result, decision } = await foldRound(handle.root, handle.round, settled, loop, handle.config)
           // Concurrent collect / cancel / revise took ownership meanwhile:
           // only the current handle owner folds and applies.
@@ -2954,15 +3410,19 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         supersedeGoal(previous, newGoalId)
         await publishBoard()
         let revisionLog: string | undefined
-        try {
-          revisionLog = await writeRevisionLog(root, newGoalId, {
-            from: previous.goalId!, to: newGoalId, reason, at,
-            abort: effectiveAbort,
-            ...(source ? { source } : {}),
-          })
-        } catch {
-          // Audit is observability: a read-only workspace must not break the
-          // revision (the lineage fields on the board still carry the change).
+        // v0.37 zombie fence: the revision audit line is durability state too —
+        // a zombie must not append its stale lineage over the live instance's.
+        if (await diskWritesAllowed(root)) {
+          try {
+            revisionLog = await writeRevisionLog(root, newGoalId, {
+              from: previous.goalId!, to: newGoalId, reason, at,
+              abort: effectiveAbort,
+              ...(source ? { source } : {}),
+            })
+          } catch {
+            // Audit is observability: a read-only workspace must not break the
+            // revision (the lineage fields on the board still carry the change).
+          }
         }
         const { round } = await launchBackground(next)
         return {
@@ -3008,10 +3468,27 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       if (action === 'collect') {
         const h = running.get(loop.goalId!)
         if (!h) {
-          // v0.31 actionable misuse error: a sync `action: "round"` never enters
-          // the background running map — its full result is already in the
-          // round call's own return value, and the round record is on disk.
-          // Point the caller at both instead of a bare throw.
+          // v0.31 actionable misuse error: collect pairs only with a settled
+          // BACKGROUND round (action "start"). A sync action "round" registers
+          // in the same map only WHILE it is in flight (v0.35 re-entry guard)
+          // and its full result is already in the round call's own return
+          // value, with the round record on disk — point the caller at both.
+          // v0.36 durability: distinguish "never launched / already folded"
+          // from "the round WAS launched in the background but this plugin
+          // instance lost the handle" — the journal file is the evidence, and
+          // an interrupted pause marker is the corroborating board state.
+          const interruptedJournals = await findInterruptedJournals(root, loop.goalId!)
+          const latestInterrupted = interruptedJournals.at(-1)
+          if (latestInterrupted !== undefined || loop.paused?.reason === 'interrupted') {
+            const journalHint = latestInterrupted !== undefined
+              ? `\njournal 在 ${latestInterrupted.journalPath}（含启动配置/子目标/委托书截断，可供人工核对；任务代理可能已完成但结果随旧实例蒸发、不可达）。`
+              : '\n无 journal 可 salvage（该轮启动于 v0.36 之前或 journal 写入失败）。'
+            throw new Error(
+              `cybernetics: goal "${loop.goalId}" has no background round to collect — 该 goal 的后台轮在插件热重载/宿主重启时中断：` +
+              `运行句柄只存在于旧插件实例内存，随重载丢失。${journalHint}` +
+              `结果不可恢复，请确认无并行写入后用 action="round" 或 "start" 重开本轮。`,
+            )
+          }
           const latest = roundLogPath(root, loop.goalId, loop.round ?? 0)
           const latestHint = loop.round && existsSync(latest)
             ? `\n该 goal 第 ${loop.round} 轮的完整 JSON 记录在：${latest}（读取它即可拿到 task report）`
@@ -3024,7 +3501,12 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
           )
         }
         if (!h.settled || h.folding) return { goalId: loop.goalId, round: h.round, pending: true }
-        const { result, decision } = await foldRound(h.root, h.round, h.settled, h.loop, h.config)
+        // v0.37 zombie fence: a collect reaching a zombie instance (stale tool
+        // registration surviving a reload) must not write the round record or
+        // retire the journal — the fold downgrades to pure memory. Healthy
+        // instances resolve true and fold exactly as before.
+        const collectWritable = await diskWritesAllowed(root)
+        const { result, decision } = await foldRound(h.root, h.round, h.settled, h.loop, h.config, { diskWrite: collectWritable })
         // v0.21: mirror the latest round's per-role model audit onto the board
         // (round file already carries the full record).
         h.loop.models = { round: h.round, agents: result.agents ?? {} }
@@ -3065,19 +3547,60 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       }
 
       // Blocking round (default). Both substrates expose {round, result, dispose}.
-      const handle: any = await startAnyRound(loop, exec.signal)
-      activeRounds.add(loop.goalId!)
+      // v0.35 re-entry guard: the blocking path now registers in the SAME
+      // running map the async path uses — entered BEFORE the substrate starts
+      // and removed in the finally — so a parallel round/revise/cancel/wait on
+      // this goal during a blocking round sees the honest in-flight state
+      // instead of a silent miss (found in the v0.34 audit: only the
+      // background path wrote the map). The entry's run/cancel/dispose stay
+      // no-ops until the real handle lands, so a racing disposeOnce/cancel in
+      // the start window cannot throw.
+      const guard: RunningRound = {
+        goalId: loop.goalId!, round: 0, parent, root, loop,
+        config: controllerConfig,
+        run: { result: new Promise(() => {}), cancel() {}, async dispose() {} },
+      }
+      running.set(loop.goalId!, guard)
+      let started: any
       let settled: any
       try {
-        settled = await handle.result
+        started = await startAnyRound(loop, exec.signal)
+        guard.round = started.round
+        guard.config = (started.config as ControllerConfig) ?? controllerConfig
+        guard.run = started
+        activeRounds.add(loop.goalId!)
+        settled = await started.result
       } finally {
         activeRounds.delete(loop.goalId!)
-        await handle.dispose()
+        // Identity-checked: a revise-with-abort may have replaced the entry's
+        // lifecycle meanwhile — never delete a newer owner's entry.
+        if (running.get(loop.goalId!) === guard) running.delete(loop.goalId!)
+        await started?.dispose()
       }
-      const { result, decision } = await foldRound(root, handle.round, settled, loop, controllerConfig)
+      // v0.35: a revise (auto-abort) could supersede this goal while the
+      // blocking round was in flight — the successor owns the work from there
+      // and the round is never folded into a dead goal (same rule as the
+      // background path's superseded check); the abort already wrote the
+      // revision audit, so return a pointed no-fold value.
+      if (loop.supersededBy !== undefined) {
+        return {
+          goalId: loop.goalId,
+          round: started.round,
+          supersededBy: loop.supersededBy,
+          decision: { action: 'pause', reason: 'failed', note: `第 ${started.round} 轮被 revise 中止：goal 已被 ${loop.supersededBy} 取代，本轮不折叠` },
+        }
+      }
+      // v0.37 zombie fence: a blocking round straddling a hot reload (the
+      // tool call outlives the module swap) must not write the round record
+      // over the live instance's reconciled state — the fold downgrades to
+      // pure memory; the decision/board updates below are in-memory and the
+      // publish is itself guarded. The tool result still reports the round so
+      // nothing is silently lost from the caller's view.
+      const roundWritable = await diskWritesAllowed(root)
+      const { result, decision } = await foldRound(root, started.round, settled, loop, controllerConfig, { diskWrite: roundWritable })
       // v0.21: mirror the latest round's per-role model audit onto the board
       // (round file already carries the full record).
-      loop.models = { round: result.round ?? handle.round, agents: result.agents ?? {} }
+      loop.models = { round: result.round ?? started.round, agents: result.agents ?? {} }
       applyDecision(loop, result.round, result, decision)
       // v0.26.0 item ④: pause-class decision → stop driver auto-continuation
       // (same rule as the collect path above). v0.29.0: durable host pause.
@@ -3096,8 +3619,17 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         round: result.round,
         decision,
         result,
-        ...roundFileOf(loop, handle.round, result),
+        ...roundFileOf(loop, started.round, result),
         ...briefWarning(loop),
+        // v0.37: honesty marker — a zombie fold wrote nothing durable (the
+        // roundFile path below is where the record WOULD be; the salvage
+        // journal stays on disk for the live instance's reconciliation).
+        ...(roundWritable ? {} : {
+          zombieSuppressed: true,
+          zombieNote:
+            '本轮在插件热重载后被降级为纯内存折叠（旧实例僵尸）：round 记录未写盘、journal 未删除、板面未覆盖。' +
+            '新实例的 collect/list 会给出 interrupted/journal 路径；结果不可恢复时请重开本轮。',
+        }),
       }
     },
   })

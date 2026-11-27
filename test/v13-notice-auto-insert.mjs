@@ -226,7 +226,7 @@ const notice = { id: 'n-1', role: 'user', source: { kind: 'cybernetics', goalId:
       sessionProjections: { register: () => () => {} },
     }, { noticePolicy })
     const tool = tools[0]
-    await tool.execute({ action: 'start', title: '直送任务', brief: 'b' }, { agent: parent, signal: undefined })
+    await tool.execute({ action: 'start', title: '直送任务', brief: 'b', executor: 'ephemeral' }, { agent: parent, signal: undefined })
     engine.runs[0].settle({ stopReason: 'completed', value: MET_ROUND(1) })
     await new Promise((r) => setImmediate(r))
     return { steered, followups }
