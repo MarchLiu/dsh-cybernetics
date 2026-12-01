@@ -44,6 +44,13 @@ export interface SessionRolesOverride {
    * global toggles never reach a pinned session.
    */
   smart?: boolean
+  /**
+   * v0.38 snapshot marker: true only for pins synthesized by
+   * `snapshotGlobalRoles` (entry-time / last-resort global snapshots). `use`
+   * pins never carry it. Legacy snapshot records predate the field and are
+   * recognized by their label prefix instead.
+   */
+  snapshot?: boolean
 }
 
 /** Canonical session key: the session log id, falling back to the agent id. */
@@ -156,9 +163,23 @@ export const ROLES_EVENT_TYPE = 'plugin:cybernetics/roles'
 /** Projection registry key for the folded session-plan state. */
 export const ROLES_PROJECTION_KEY = 'cyberneticsSessionPlan'
 
-/** Folded projection state: the override, or null = follow global. */
+/** Evidence that a snapshot replaced an earlier non-snapshot (`use`) pin. */
+export interface SessionPlanLossEvidence {
+  preset: string
+  label: string
+  appliedAt?: string
+}
+
+/**
+ * Folded projection state: the CURRENT override, or null = follow global.
+ * `lostUsePin` is transition evidence retained across the whole-value writes:
+ * when a global snapshot overwrite lands after a non-snapshot use pin, the
+ * overwritten pin is remembered here so later rounds can say honestly that
+ * the session fell back to global because the original use pin was lost.
+ */
 export interface SessionPlanState {
   override: SessionRolesOverride | null
+  lostUsePin?: SessionPlanLossEvidence
 }
 
 /** Duck-typed Zod stand-in (see src/sessionMode.ts for the rationale). */
@@ -180,29 +201,90 @@ export interface SessionPlanProjectionDefinitionLike {
   stateVersion: number
 }
 
+/** True for a pin synthesized from the global configuration, never for `use`. */
+export function isSnapshotOverride(override: SessionRolesOverride | null | undefined): boolean {
+  if (override === null || override === undefined) return false
+  return override.snapshot === true || override.label.startsWith('进入时全局快照')
+}
+
+/** Normalize one override payload (garbage heals to undefined). */
+function normalizeOverride(candidate: unknown): SessionRolesOverride | undefined {
+  if (candidate === null || candidate === undefined || typeof candidate !== 'object') return undefined
+  const c = candidate as Record<string, unknown>
+  if (typeof c.preset !== 'string' || typeof c.label !== 'string') return undefined
+  return {
+    preset: c.preset,
+    label: c.label,
+    roles: (c.roles !== null && typeof c.roles === 'object' ? c.roles : {}) as SessionRolesOverride['roles'],
+    appliedAt: typeof c.appliedAt === 'string' ? c.appliedAt : '',
+    ...(c.smart === true ? { smart: true } : {}),
+    ...(c.snapshot === true ? { snapshot: true } : {}),
+  }
+}
+
 /** Normalize one record payload into a whole-value state write (garbage heals to null). */
 function planStateOf(data: unknown): SessionPlanState {
   if (data === null || typeof data !== 'object') return { override: null }
-  const candidate = (data as { override?: unknown }).override
-  if (candidate === null || candidate === undefined) return { override: null }
-  if (typeof candidate !== 'object') return { override: null }
-  const c = candidate as Record<string, unknown>
-  if (typeof c.preset !== 'string' || typeof c.label !== 'string') return { override: null }
+  return { override: normalizeOverride((data as { override?: unknown }).override) ?? null }
+}
+
+/** Normalize the folded state itself (stateVersion 2 carries lostUsePin). */
+function normalizePlanState(value: unknown): SessionPlanState {
+  const base = planStateOf(value)
+  if (value === null || typeof value !== 'object') return base
+  const rawLoss = (value as { lostUsePin?: unknown }).lostUsePin
+  if (rawLoss === null || rawLoss === undefined || typeof rawLoss !== 'object') return base
+  const loss = rawLoss as Record<string, unknown>
+  if (typeof loss.preset !== 'string' || typeof loss.label !== 'string') return base
   return {
-    override: {
-      preset: c.preset,
-      label: c.label,
-      roles: (c.roles !== null && typeof c.roles === 'object' ? c.roles : {}) as SessionRolesOverride['roles'],
-      appliedAt: typeof c.appliedAt === 'string' ? c.appliedAt : '',
-      ...(c.smart === true ? { smart: true } : {}),
+    ...base,
+    lostUsePin: {
+      preset: loss.preset,
+      label: loss.label,
+      ...(typeof loss.appliedAt === 'string' ? { appliedAt: loss.appliedAt } : {}),
     },
+  }
+}
+
+/** Compact evidence object for a use pin overwritten by a global snapshot. */
+function lossEvidenceOf(override: SessionRolesOverride): SessionPlanLossEvidence {
+  return {
+    preset: override.preset,
+    label: override.label,
+    ...(override.appliedAt ? { appliedAt: override.appliedAt } : {}),
+  }
+}
+
+/**
+ * Fold one whole-value roles record. Besides the last-write-wins override,
+ * preserve the transition evidence `use pin -> global snapshot`: that transition
+ * is exactly the silent failure shape of the v0.38 incident (the in-memory use
+ * pin vanished and a later fallback snapshot became the session's durable pin).
+ * A fresh non-snapshot use pin or an explicit clear resets the evidence.
+ */
+function foldPlanRecord(state: SessionPlanState, data: unknown): SessionPlanState {
+  const next = planStateOf(data)
+  if (next.override !== null && !isSnapshotOverride(next.override)) {
+    return { override: next.override }
+  }
+  if (next.override === null) return { override: null }
+  // Snapshot write: preserve older loss evidence, or create it when the write
+  // directly replaces a non-snapshot use pin in the replayed history.
+  const lostUsePin = state.override !== null && !isSnapshotOverride(state.override)
+    ? lossEvidenceOf(state.override)
+    : state.lostUsePin
+  return {
+    override: next.override,
+    ...(lostUsePin !== undefined ? { lostUsePin } : {}),
   }
 }
 
 /**
  * The projection definition for `ctx.sessionProjections.register()`. Every
  * `plugin:cybernetics/roles` event is a whole-value write ({ override: … |
- * null }); last write wins — append-only history, no delta merge.
+ * null }); last write wins — append-only history, no delta merge. stateVersion
+ * 2 adds the lost-use-pin transition evidence, forcing persisted-cache
+ * invalidation and a clean replay of existing session logs.
  */
 export function cyberneticsSessionPlanProjection(): SessionPlanProjectionDefinitionLike {
   return {
@@ -213,39 +295,90 @@ export function cyberneticsSessionPlanProjection(): SessionPlanProjectionDefinit
       if (event?.type !== ROLES_EVENT_TYPE) return state
       // A fresh object per owned event: the host republishes only when the
       // view reference changes (same convention as sessionMode.ts).
-      return planStateOf(event.data)
+      return foldPlanRecord(state, event.data)
     },
     wire: {
       viewSchema: passThrough<SessionPlanState>(),
       view: (state) => state,
     },
-    stateVersion: 1,
+    stateVersion: 2,
   }
 }
 
 // --- v0.38 session plan pinning ----------------------------------------------
 //
-// Defect this closes: the dispatch read point folded the session override OVER
-// the live global fields (taskAgentModel/… + smartAgentModelSelection), and the
-// override itself lived only in the in-memory `store` — so (a) any role/field
-// the session plan did not cover tracked the global settings card, (b) a host
-// reload/new module instance dropped the in-memory store and the session
-// silently fell back to the GLOBAL plan (the「claude-connect 无产出」symptom
-// for a session that had run `use ihainan-swe`). Invariant now: the first
-// round of a session pins a plan (the `use` pick, or a snapshot of the global
-// defaults at entry), persisted as a `plugin:cybernetics/roles` record; the
-// dispatch reads ONLY the pinned plan; `use` is the only way to change it.
+// Defect this closes: the override itself lived only in the in-memory `store`
+// — a host reload/new module instance dropped it and the session silently fell
+// back to the GLOBAL plan (the「claude-connect 无产出」symptom for a session
+// that had run `use ihainan-swe`). Invariant now: the first round of a session
+// pins a plan (the `use` pick, or a snapshot of the global defaults at entry),
+// persisted as a `plugin:cybernetics/roles` record; the pinned rows win, while
+// uncovered roles/fields deliberately keep the documented v0.25.5 fallthrough
+// to the folded global configuration (see `pinnedRoles`). `use` remains the
+// only way to change the pinned rows.
 
-/** Read the replayed projection override (survives host reloads). */
-export function projectedSessionRolesOverride(ctx: unknown, session: unknown): SessionRolesOverride | undefined {
+/** Read the replayed projection state (survives host reloads). */
+export function projectedSessionPlan(ctx: unknown, session: unknown): SessionPlanState | undefined {
   const projections = (ctx as { sessionProjections?: { stateOf?(s: unknown, k: string): unknown } })?.sessionProjections
   if (session == null || typeof projections?.stateOf !== 'function') return undefined
   try {
-    const state = projections.stateOf(session, ROLES_PROJECTION_KEY)
-    const folded = planStateOf(state)
-    return folded.override ?? undefined
+    return normalizePlanState(projections.stateOf(session, ROLES_PROJECTION_KEY))
   } catch {
     return undefined
+  }
+}
+
+/** Read the replayed projection override (survives host reloads). */
+export function projectedSessionRolesOverride(ctx: unknown, session: unknown): SessionRolesOverride | undefined {
+  return projectedSessionPlan(ctx, session)?.override ?? undefined
+}
+
+/**
+ * Best-effort forensic scan of the session log for plan-pin loss evidence.
+ *
+ * The projection is the canonical replay face. This scan exists for the narrow
+ * incident window in which that face is unavailable/stale (hot reload ordering,
+ * a persisted pre-v0.38 cache, or a test double without a projection registry):
+ * the events themselves still show whether a non-snapshot `use` pin was later
+ * overwritten by a snapshot. It is read-only, defensive, and never substitutes
+ * for the projection override itself. Hosts whose Session hides the legacy
+ * synchronous snapshot API simply yield no evidence.
+ */
+export function inspectSessionPlanHistory(session: unknown): { current?: SessionRolesOverride | null; lostUsePin?: SessionPlanLossEvidence } {
+  const snapshotEvents = (session as { snapshotEvents?: unknown } | null | undefined)?.snapshotEvents
+  if (typeof snapshotEvents !== 'function') return {}
+  let events: unknown
+  try {
+    events = (snapshotEvents as () => unknown).call(session)
+  } catch {
+    return {}
+  }
+  if (!Array.isArray(events)) return {}
+  let current: SessionRolesOverride | null | undefined
+  let lostUsePin: SessionPlanLossEvidence | undefined
+  for (const event of events) {
+    if (event === null || typeof event !== 'object') continue
+    const e = event as { type?: unknown; data?: unknown }
+    if (e.type !== ROLES_EVENT_TYPE) continue
+    const next = planStateOf(e.data).override
+    if (next !== null && !isSnapshotOverride(next)) {
+      current = next
+      lostUsePin = undefined
+      continue
+    }
+    if (next === null) {
+      current = null
+      lostUsePin = undefined
+      continue
+    }
+    if (current !== null && current !== undefined && !isSnapshotOverride(current)) {
+      lostUsePin = lossEvidenceOf(current)
+    }
+    current = next
+  }
+  return {
+    ...(current !== undefined ? { current } : {}),
+    ...(lostUsePin !== undefined ? { lostUsePin } : {}),
   }
 }
 
@@ -273,22 +406,33 @@ export function snapshotGlobalRoles(
     roles,
     appliedAt: new Date().toISOString(),
     ...(smart ? { smart: true } : {}),
+    snapshot: true,
   }
 }
 
 /**
- * Pinned dispatch roles: the base roles table keeps non-canonical role rows
- * (e.g. `frontend`), but default/verify/triage come ONLY from the pin — an
- * uncovered row means inherit the session agent, never the global field.
+ * Pinned dispatch roles (v0.38 semantics, restoring the documented v0.25.5
+ * rule): pin rows win over the folded global rows per role AND per field;
+ * roles or fields the pin does not cover fall back to the global configuration,
+ * and only a role/field absent there inherits the session agent. Rationale:
+ * `/cybernetics use` is a partial-session override in the user's mental model
+ * ("I only changed task; the other roles stay as they were"), not a wholesale
+ * amnesia of the global card. Non-canonical rows (e.g. `frontend`) pass
+ * through untouched.
  */
 export function pinnedRoles(
   base: Record<string, SessionRoleSpec | undefined>,
   pin: SessionRolesOverride,
 ): Record<string, SessionRoleSpec | undefined> {
   const out: Record<string, SessionRoleSpec | undefined> = { ...base }
-  delete out.default; delete out.verify; delete out.triage
-  if (pin.roles.task) out.default = { ...pin.roles.task }
-  if (pin.roles.verify) out.verify = { ...pin.roles.verify }
-  if (pin.roles.triage) out.triage = { ...pin.roles.triage }
+  const pairs: Array<['default' | 'verify' | 'triage', SessionRoleSpec | undefined]> = [
+    ['default', pin.roles.task],
+    ['verify', pin.roles.verify],
+    ['triage', pin.roles.triage],
+  ]
+  for (const [key, spec] of pairs) {
+    if (!spec) continue
+    out[key] = { ...out[key], ...spec }
+  }
   return out
 }

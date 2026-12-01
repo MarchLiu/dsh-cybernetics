@@ -115,7 +115,8 @@ function makeSessionFactoryLocal({ projections, states }) {
   // override on + global off → full orchestration incl. ALL-GOALS
   appendModeEvent(host, sessB, true)
   const tOn = section.text({ agent: { session: sessB } })
-  assert.match(tOn, /ALL-GOALS MODE ACTIVE/, 'override on: ALL-GOALS routing injected')
+  assert.ok(!tOn.includes('ALL-GOALS MODE ACTIVE'), 'override on: ALL-GOALS follows config (global off => not injected)')
+  assert.match(tOn, /HARD GATE ACTIVE/, 'override on: hardGate follows config')
   // override off → nothing at all
   appendModeEvent(host, sessC, false)
   const tOff = section.text({ agent: { session: sessC } })

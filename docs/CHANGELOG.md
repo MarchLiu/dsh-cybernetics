@@ -4,6 +4,22 @@
 > 当下的功能与使用方式以 [README.md](../README.md) 为准；协议细节见 [protocol.md](protocol.md)。
 > 约定：`src/` 改动需宿主重载生效；`lib/client.js` 改动需重启宿主（客户端模块图在宿主启动时构建）并刷新浏览器；`workflows/round.js` 改动热生效。
 
+## v0.38（2026-12-01）：会话角色方案 durable pin——热重载恢复、续轮重读、丢 pin 显式标注
+
+**问题**：`/cybernetics use <id>` 的会话级方案只活在进程内存；热重载后派发链静默回退全局方案，且 `snapshotGlobalRoles` 一旦把全局快照写回会话记录，原来的 use pin 就在投影历史里被覆盖，事后无法分辨「用户有意选择全局」还是「use pin 丢失」。同时后台 continuation 链在首轮工具调用时捕获角色闭包，中途执行 `use` 不会影响 N+1 轮；`pinnedRoles` 又把未覆盖角色清空为 session-agent 继承，违背 v0.25.5 文档化「未覆盖角色/字段继续跟随全局」直觉。
+
+**实现**：
+- **entry/round durable pin**：进入 cybernetics（`/cybernetics on`）立即 pin 当前全局快照；首轮兜底也会快照。pin 携带 task/verify/triage 行、smartAgentModelSelection 的 pin-time 拷贝和 `snapshot:true` 标记；`use` pin 永不带 snapshot 标记。round 解析顺序为内存 store → `cyberneticsSessionPlan` projection replay → 当前全局快照兜底，replay 恢复后重新水合内存 store。
+- **写失败不静默**：`use` 追加 `plugin:cybernetics/roles` 投影记录失败时，命令仍成功（内存 pin 当下可用），但回执明确警告「会话记录写入失败，热重载后将回退全局方案」并附写入错误。
+- **丢 pin 证据链**：会话方案 projection 升至 stateVersion 2，在 `use pin → 全局快照` 迁移时保留 `lostUsePin`；兼容路径会只读扫描会话事件历史以覆盖热重载重放窗口/陈旧缓存。round 记录新增 `sessionPlan` 审计；后台轮完成/暂停通知在检测到该证据时明确写出「原 use pin 丢失，已回退全局方案」。
+- **continuation 链重读 pin**：角色方案解析提取为每次 launch 都调用的函数；`noticePolicy='decision'` 的后台 N→N+1 续轮会重新读取内存 store / projection，中途执行 `use` 立即影响下一轮。同步 `action='round'` 仍只在启动时解析一次，行为不变。
+- **部分覆盖语义恢复 v0.25.5 文档口径**：`pinnedRoles` 改为 pin 行逐角色、逐字段覆盖折叠后的全局配置；未覆盖角色/字段继续跟随全局，只有全局也未设置时才继承 session agent。非 canonical 命名角色行不受影响。选择该方案而不是「pin 未覆盖即清空」，因为用户直觉是「我只设了 task，其他角色照旧」。
+- **smart 选择边界不变**：smartAgentModelSelection 仍只填补没有显式 provider/model 的行；pin/显式配置行永远优先（explicit always wins）。
+
+**测试**：更新 `test/v38-session-plan-pin.mjs`（entry pin、smart pin、部分覆盖合并、projection transition evidence、写失败回执）；新增 `test/v38-hot-reload-pin.mjs` 端到端覆盖：`use` → 清空内存模拟热重载 → projection replay 恢复 pin 并启动 direct round；decision 后台 continuation 中途 `use` 后 N+1 轮换新 pin；丢 pin 回退在 round JSON 与通知中可见。`npm run typecheck` 通过；全量离线测试通过。
+
+**生效手段**：仅 `src/` 改动——保存触发宿主 watch 重载；未触碰 `lib/client.js`。
+
 ## v0.37（2026-11-27）：active-instance 僵尸实例围栏——热重载后旧实例不得破坏新实例磁盘状态
 
 **问题**：热重载在同一宿主进程内重新导入插件模块；旧模块实例的在飞轮结算 continuation（尤其 `noticePolicy='decision'` 的后台折叠链）仍可作为「僵尸」继续运行。v0.36 已把 journal 与 interrupted 重灌落盘，但没有任何机制阻止僵尸随后写竞争 round 记录、删除 salvage journal、用陈旧内存板覆盖已修正快照，甚至自动续出并行 N+1 轮。

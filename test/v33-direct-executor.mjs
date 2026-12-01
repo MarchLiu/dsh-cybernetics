@@ -84,6 +84,17 @@ const ctxOf = (service) => ({
   reflect: { get: (name) => (name === 'subagents' ? service : undefined) },
 })
 
+// Time-bounded condition wait: replaces fixed-iteration setImmediate loops
+// which race on slow/loaded hosts — poll with setTimeout until the condition
+// holds or the deadline expires (the assertion after the wait stays unchanged).
+async function waitFor(cond, timeoutMs = 10000) {
+  const t0 = Date.now()
+  while (!cond()) {
+    if (Date.now() - t0 >= timeoutMs) break
+    await new Promise((r) => setTimeout(r, 5))
+  }
+}
+
 const REPORT = { summary: '实现完成', done: true, artifacts: ['src/x.ts'], evidence: '测试全绿', nextStepThoughts: ['补文档', '做 live 验证'] }
 const VERDICT = { met: true, criteria: [], gaps: [], goalItselfQuestionable: false }
 const TRIAGE = { auto: [{ step: '补文档', rationale: '低风险' }], defer: [], reject: [], human: [] }
@@ -116,7 +127,7 @@ function complete(service, index, structured) {
   assert.equal(typeof handle.dispose, 'function')
 
   // Only the task activation exists so far — strict serial ordering.
-  for (let i = 0; i < 50 && service.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length === 0))
   assert.equal(service.activations.length, 1, 'task starts first, alone')
   const taskSpec = service.specs[0]
   assert.equal(taskSpec.label, 'task:default')
@@ -128,7 +139,7 @@ function complete(service, index, structured) {
   assert.equal('agentPreset' in taskSpec, false, 'no preset configured → key omitted')
 
   complete(service, 0, REPORT)
-  for (let i = 0; i < 50 && service.activations.length < 2; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length < 2))
   assert.equal(service.activations.length, 2, 'verify starts only after task settled+disposed')
   assert.equal(service.activations[0].disposed, true, 'task activation disposed before verify starts (zero-leak serial)')
   const verifySpec = service.specs[1]
@@ -140,7 +151,7 @@ function complete(service, index, structured) {
   assert.ok(verifyPrompt.includes(JSON.stringify(REPORT, null, 2)), 'verify prompt embeds the task report JSON')
 
   complete(service, 1, VERDICT)
-  for (let i = 0; i < 50 && service.activations.length < 3; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length < 3))
   assert.equal(service.activations.length, 3, 'triage starts last')
   const triageSpec = service.specs[2]
   assert.equal(triageSpec.label, 'triage')
@@ -173,7 +184,7 @@ function complete(service, index, structured) {
 {
   const service = mockSubagents()
   const handle = await startDirectRound(ctxOf(service), parent, loopOf(), configOf())
-  for (let i = 0; i < 50 && service.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length === 0))
   // No override configured → null-class settlement stays null (no retry possible).
   service.activations[0].settle({ output: [], stopReason: 'error', diagnostic: 'provider exploded' })
   const settled = await handle.result
@@ -188,9 +199,9 @@ function complete(service, index, structured) {
 {
   const service = mockSubagents()
   const handle = await startDirectRound(ctxOf(service), parent, loopOf(), configOf())
-  for (let i = 0; i < 50 && service.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length === 0))
   complete(service, 0, REPORT)
-  for (let i = 0; i < 50 && service.activations.length < 2; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length < 2))
   service.activations[1].settle({ output: [], stopReason: 'max-tokens', diagnostic: 'ceiling hit' })
   const settled = await handle.result
   assert.equal(settled.value.failed, 'verify agent 失败，本轮无结果')
@@ -204,12 +215,12 @@ function complete(service, index, structured) {
 {
   const service = mockSubagents()
   const handle = await startDirectRound(ctxOf(service), parent, loopOf(), configOf())
-  for (let i = 0; i < 50 && service.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length === 0))
   complete(service, 0, REPORT)
-  for (let i = 0; i < 50 && service.activations.length < 2; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length < 2))
   const unmetVerdict = { met: false, criteria: [], gaps: ['缺口甲'], goalItselfQuestionable: false }
   complete(service, 1, unmetVerdict)
-  for (let i = 0; i < 50 && service.activations.length < 3; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length < 3))
   const triagePrompt = service.specs[2].prompt[0].text
   assert.ok(triagePrompt.includes('verify 结果：未达成，缺口：缺口甲'), 'unmet verdict folds gaps into the triage prompt')
   // triage settles completed but WITHOUT structured → null → emptyTriage fallback (round.js:376)
@@ -226,7 +237,7 @@ function complete(service, index, structured) {
 {
   const service = mockSubagents()
   const handle = await startDirectRound(ctxOf(service), parent, loopOf(), configOf())
-  for (let i = 0; i < 50 && service.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length === 0))
   handle.cancel('test cancel')
   const settled = await handle.result
   assert.equal(settled.stopReason, 'cancelled', 'cancel() settles the handle result as cancelled')
@@ -242,11 +253,11 @@ function complete(service, index, structured) {
   const service2 = mockSubagents()
   const config = configOf({ roles: { default: { provider: 'p1', model: 'm1' } } })
   const handle2 = await startDirectRound(ctxOf(service2), parent, loopOf(), config)
-  for (let i = 0; i < 50 && service2.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service2.activations.length === 0))
   handle2.cancel('cancel before settlement lands')
   const settled2 = await handle2.result
   assert.equal(settled2.stopReason, 'cancelled')
-  for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setTimeout(r, 25))
   assert.equal(service2.activations.length, 1, 'no fallback retry spawned after cancel — the aborted settlement is not a model signal')
   await handle2.dispose()
   console.log('✓ 3b cancel before settlement: fallback retry suppressed by the round-signal guard')
@@ -269,7 +280,7 @@ function complete(service, index, structured) {
   }
   const config = configOf({ roles: { default: { provider: 'dead-provider', model: 'dead-model', reasoningEffort: 'high' } } })
   const handle = await startDirectRound(ctxOf(failing), parent, loopOf({ depth: 'quick' }), config)
-  for (let i = 0; i < 50 && service.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length === 0))
   assert.equal(service.activations.length, 1, 'the retry starts exactly one more activation')
   const retrySpec = service.specs[0]
   assert.equal('agentOptions' in retrySpec, false, 'the retry drops EVERY override — session model inheritance, same as round.js')
@@ -299,17 +310,17 @@ function complete(service, index, structured) {
   const service = mockSubagents()
   const config = configOf({ roles: { verify: { provider: 'p1', model: 'm1' } } })
   const handle = await startDirectRound(ctxOf(service), parent, loopOf(), config)
-  for (let i = 0; i < 50 && service.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length === 0))
   complete(service, 0, REPORT)
-  for (let i = 0; i < 50 && service.activations.length < 2; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length < 2))
   // verify's first attempt: error settlement with a quota diagnostic — the
   // direct-only enrichment (workflow could not even SEE this reason).
   service.activations[1].settle({ output: [], stopReason: 'error', diagnostic: 'insufficient quota on account' })
-  for (let i = 0; i < 50 && service.activations.length < 3; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length < 3))
   assert.equal(service.activations.length, 3, 'verify retry spawned (null-class + override in effect)')
   assert.equal('agentOptions' in service.specs[2], false, 'verify retry drops the override')
   complete(service, 2, VERDICT)
-  for (let i = 0; i < 50 && service.activations.length < 4; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length < 4))
   complete(service, 3, TRIAGE)
   const settled = await handle.result
   assert.equal(settled.stopReason, 'completed')
@@ -326,7 +337,7 @@ function complete(service, index, structured) {
 {
   const service = mockSubagents()
   const handle = await startDirectRound(ctxOf(service), parent, loopOf({ depth: 'quick' }), configOf())
-  for (let i = 0; i < 50 && service.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length === 0))
   service.activations[0].settle({ output: [], stopReason: 'refusal' })
   const settled = await handle.result
   assert.equal(settled.value.failed, 'task agent 失败，本轮无结果')
@@ -410,7 +421,7 @@ function complete(service, index, structured) {
 {
   const service = mockSubagents()
   const handle = await startDirectRound(ctxOf(service), parent, loopOf({ depth: 'quick' }), configOf())
-  for (let i = 0; i < 50 && service.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length === 0))
   complete(service, 0, { ...REPORT, done: false })
   const settled = await handle.result
   assert.equal(service.activations.length, 1, 'quick: exactly one activation')
@@ -451,7 +462,7 @@ function complete(service, index, structured) {
   )
   // same backend WITHOUT overrides → passes preflight (nothing to drop)
   const handle = await startDirectRound(ctxOf(noOpts), parent, loopOf({ depth: 'quick' }), configOf())
-  for (let i = 0; i < 50 && noOpts.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(noOpts.activations.length === 0))
   complete(noOpts, 0, REPORT)
   const settled = await handle.result
   assert.equal(settled.stopReason, 'completed', 'no overrides → agentOptions capability not needed')
@@ -472,7 +483,7 @@ function complete(service, index, structured) {
   const service = mockSubagents()
   const smartSelection = { enabled: true, taskClass: 'standard', inputChars: 10, inputPreview: 'x', catalogSize: 3, catalogStatus: 'ok', roles: [] }
   const handle = await startDirectRound(ctxOf(service), parent, loopOf({ depth: 'quick' }), configOf({ smartSelection }))
-  for (let i = 0; i < 50 && service.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length === 0))
   complete(service, 0, REPORT)
   const settled = await handle.result
   assert.deepEqual(settled.value.smartSelection, smartSelection, 'smart-selection audit echoes verbatim into the round record')
@@ -494,11 +505,11 @@ function complete(service, index, structured) {
   board.set(loop.goalId, loop)
   boards.set(sessionObj, board)
   const handle = await startDirectRound(ctxOf(service), parent, loop, configOf())
-  for (let i = 0; i < 50 && service.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length === 0))
   complete(service, 0, REPORT)
-  for (let i = 0; i < 50 && service.activations.length < 2; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length < 2))
   complete(service, 1, VERDICT)
-  for (let i = 0; i < 50 && service.activations.length < 3; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length < 3))
   complete(service, 2, TRIAGE)
   await handle.result
   const agents = loop.agents ?? []
@@ -535,12 +546,12 @@ function complete(service, index, structured) {
   const exec = { agent: parentAgent, signal: undefined }
 
   const p = tool.execute({ action: 'round', title: 'direct 集成', brief: '委托书', executor: 'direct' }, exec)
-  for (let i = 0; i < 100 && service.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length === 0))
   assert.equal(service.activations.length, 1, 'direct round started through the tool path, no workflow run')
   complete(service, 0, REPORT)
-  for (let i = 0; i < 100 && service.activations.length < 2; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length < 2))
   complete(service, 1, VERDICT)
-  for (let i = 0; i < 100 && service.activations.length < 3; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(service.activations.length < 3))
   complete(service, 2, TRIAGE)
   const out = await p
   assert.equal(out.decision.action, 'pause')
@@ -597,13 +608,13 @@ function complete(service, index, structured) {
   ctxC.tools = { register: (d) => { toolsC.push(d); return () => {} } }
   apply(ctxC, {})
   const pC = toolsC[0].execute({ action: 'round', title: '默认路径直连', brief: '委托书' }, exec)
-  for (let i = 0; i < 100 && serviceC.activations.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(serviceC.activations.length === 0))
   assert.equal(serviceC.activations.length, 1, 'unconfigured goal → direct activations start')
   assert.equal(engineStrict.runs.length, 0, 'unconfigured goal never touches the workflow engine')
   complete(serviceC, 0, REPORT)
-  for (let i = 0; i < 100 && serviceC.activations.length < 2; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(serviceC.activations.length < 2))
   complete(serviceC, 1, VERDICT)
-  for (let i = 0; i < 100 && serviceC.activations.length < 3; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => !(serviceC.activations.length < 3))
   complete(serviceC, 2, TRIAGE)
   const outC = await pC
   assert.equal(outC.decision.reason, 'met')
@@ -637,7 +648,7 @@ function complete(service, index, structured) {
   ctx3.tools = { register: (d) => { tools3.push(d); return () => {} } }
   apply(ctx3, {})
   const p3 = tools3[0].execute({ action: 'round', title: '显式临时通道', brief: '委托书', executor: 'ephemeral' }, exec)
-  for (let i = 0; i < 100 && engineRuns.length === 0; i++) await new Promise((r) => setImmediate(r))
+  await waitFor(() => engineRuns.length > 0)
   assert.equal(engineRuns.length, 1, "explicit executor 'ephemeral' still starts a workflow run — the escape hatch works")
   engineRuns[0].settle({ stopReason: 'completed', value: { round: 1, failed: 'script-mock' } })
   await p3

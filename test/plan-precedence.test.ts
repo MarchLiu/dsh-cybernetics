@@ -227,7 +227,8 @@ const mkAssembly = () => ({ tools: [{ name: 'bash' }, { name: 'edit' }, { name: 
   host.states.get('cyberneticsMode')!.set(s, { override: true })
   setPlanState(host, s, NO_PLAN)
   const t = section.text({ agent: { session: s } })
-  assert.match(t, /ALL-GOALS MODE ACTIVE/, 'override on without plan: full orchestration guidance')
+  assert.match(t, /HARD GATE ACTIVE/, 'override on without plan: orchestration guidance, ALL-GOALS follows config (off)')
+  assert.ok(!t.includes('ALL-GOALS MODE ACTIVE'))
   assert.ok(!t.includes('PLAN MODE ACTIVE'))
   // inherit global off
   const host2 = fakeHost({ hardGate: true, allGoalsMode: false })

@@ -78,6 +78,18 @@ export interface RoundResult {
    * Absent on rounds that never had a journal (sync rounds, pre-v0.36 folds).
    */
   journalArchived?: boolean
+  /**
+   * v0.38 session-plan audit: the pinned plan this round actually launched
+   * with. `lostUsePin` is present when the launch fell back to a global
+   * snapshot after evidence of an earlier non-snapshot `use` pin — the round
+   * record must name that degradation instead of silently looking intentional.
+   */
+  sessionPlan?: {
+    preset: string
+    label: string
+    snapshot?: boolean
+    lostUsePin?: { preset: string; label: string; appliedAt?: string }
+  }
 }
 
 /** LLM target overrides for one sub-agent role; workflow `agent()` opts subset. */
@@ -182,6 +194,12 @@ export interface ControllerConfig {
    * very next round.
    */
   smartSelection?: SmartSelectionAudit
+  /**
+   * v0.38 launch-time pinned session-plan audit. Copied into the round record
+   * by foldRound; especially important when `lostUsePin` marks a fallback
+   * from a lost `use` pin to the global snapshot.
+   */
+  sessionPlan?: RoundResult['sessionPlan']
 }
 
 /** What the controller decided after folding one round. */
@@ -915,7 +933,14 @@ export async function foldRound(
   // executor resolves to 'direct' — the round file must name the substrate
   // that actually ran, and unset now MEANS direct (the workflow substrate is
   // opt-in via an explicit executor 'ephemeral').
-  const logged: RoundResult = { ...result, executor: state.executor ?? 'direct' }
+  const logged: RoundResult = {
+    ...result,
+    executor: state.executor ?? 'direct',
+    // v0.38 audit: keep the launch-time pinned-plan degradation evidence on
+    // the durable round record even when the round script knows nothing about
+    // session-plan pinning (the workflow script is substrate-agnostic here).
+    ...(config.sessionPlan !== undefined ? { sessionPlan: config.sessionPlan } : {}),
+  }
   // v0.21 audit: per-role effective model target (script rows win, config +
   // fallbacks fill the gaps), so every round file names what ran on what.
   logged.agents = mergeAgentAudit(config, state, result)

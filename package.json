@@ -1,6 +1,6 @@
 {
   "name": "@mars.liu/dsh-cybernetics",
-  "version": "0.37.0",
+  "version": "0.38.0",
   "license": "MIT",
   "private": false,
   "files": [
@@ -48,5 +48,16 @@
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-session": "*"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh-error": "^0.2.2-rc.5"
+  },
+  "optionalDependencies": {
+    "@deepseek-ai/dsh-agent": "file:/Users/mars/.dsh/profiles/web/node_modules/@deepseek-ai/dsh-agent",
+    "@deepseek-ai/dsh-workflow": "file:/Users/mars/.dsh/profiles/web/node_modules/@deepseek-ai/dsh-workflow"
+  },
+  "scripts": {
+    "test": "set -e; for f in test/*.mjs test/*.test.ts; do [ -e \"$f\" ] || continue; echo \"== $f\"; node --import ./test/shims/register.mjs \"$f\"; done",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
   }
 }

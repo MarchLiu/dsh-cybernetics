@@ -49,7 +49,8 @@ import {
   ROLES_EVENT_TYPE, clearSessionRolesOverride, cyberneticsSessionPlanProjection, formatSessionRolesOverride,
   getSessionRolesOverride, peekSessionAutoPending, sessionRolesKeyOf,
   setSessionAutoPending, setSessionRolesOverride, takeSessionAutoPending,
-  pinnedRoles, projectedSessionRolesOverride, snapshotGlobalRoles,
+  pinnedRoles, projectedSessionPlan, projectedSessionRolesOverride, snapshotGlobalRoles,
+  inspectSessionPlanHistory, isSnapshotOverride,
 } from './sessionRoles.ts'
 import {
   MODE_EVENT_TYPE, MODE_LEGACY_EVENT_TYPE, cyberneticsModeProjection, effectiveEnabled, modeOverrideOf, planWanted,
@@ -1169,6 +1170,46 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
     effectiveEnabled(ctx, session, allGoalsMode())
   const disposers: Array<() => void> = []
 
+  /**
+   * v0.38: fold the flat settings-panel model/effort fields into the canonical
+   * roles shape — the single source of truth shared by the round-dispatch read
+   * point, the `/cybernetics on` entry-time pin and the `use` smart snapshot.
+   * Unset fields leave their role untouched (= inherit the session agent).
+   */
+  const foldGlobalRoles = (): RolesConfig => {
+    const roleOverrides: RolesConfig = { ...readConfigField(config.roles, {} as RolesConfig) }
+    const taskSpec = parseAgentModelSpec(readConfigField(config.taskAgentModel, ''))
+    if (taskSpec) roleOverrides.default = { ...roleOverrides.default, ...taskSpec }
+    const verifySpec = parseAgentModelSpec(readConfigField(config.verifyAgentModel, ''))
+    if (verifySpec) roleOverrides.verify = { ...roleOverrides.verify, ...verifySpec }
+    const triageSpec = parseAgentModelSpec(readConfigField(config.triageAgentModel, ''))
+    if (triageSpec) roleOverrides.triage = { ...roleOverrides.triage, ...triageSpec }
+    const taskEffort = sanitizeReasoningEffort(readConfigField(config.taskAgentReasoningEffort, ''))
+    if (taskEffort) roleOverrides.default = { ...roleOverrides.default, reasoningEffort: taskEffort }
+    const verifyEffort = sanitizeReasoningEffort(readConfigField(config.verifyAgentReasoningEffort, ''))
+    if (verifyEffort) roleOverrides.verify = { ...roleOverrides.verify, reasoningEffort: verifyEffort }
+    const triageEffort = sanitizeReasoningEffort(readConfigField(config.triageAgentReasoningEffort, ''))
+    if (triageEffort) roleOverrides.triage = { ...roleOverrides.triage, reasoningEffort: triageEffort }
+    return roleOverrides
+  }
+  const globalSmartOn = (): boolean => readConfigField(config.smartAgentModelSelection, false) === true
+  /**
+   * v0.38 entry-time pinning (invariant: a session's plan is fixed when it
+   * ENTERS cybernetics, not when its first round happens to launch). Pins the
+   * current global snapshot when the session carries no pin yet — in memory
+   * and as the replayable session record; a no-op when a pin already exists
+   * (`use` or an earlier entry/round), so `use` stays the only way to change it.
+   */
+  const pinSessionRolesAtEntry = (agent: unknown, session: unknown): void => {
+    const key = sessionRolesKeyOf(agent)
+    if (key === undefined) return
+    if (getSessionRolesOverride(key) !== undefined) return
+    if (projectedSessionRolesOverride(ctx, session) !== undefined) return
+    const snapshot = snapshotGlobalRoles(foldGlobalRoles(), globalSmartOn(), readConfigField(config.presetPlan, ''))
+    setSessionRolesOverride(key, snapshot)
+    try { appendModeRecord(session, ROLES_EVENT_TYPE, { override: snapshot }) } catch { /* pin stays in memory */ }
+  }
+
   // v0.6: register the multi-goal session projection, so every goal on the
   // session board — not just dsh-goal's single focus slot — reaches the
   // 「目标 / Goal」tab. The registration rides this plugin's fiber: unloading
@@ -1257,7 +1298,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         // planWanted predicate the gate exemption reads (§4.1), so guidance
         // and gate can never drift apart.
         if (planWanted(ctx, session)) return PLAN_PRECEDENCE_GUIDANCE
-        const allGoals = override === true ? true : allGoalsMode()
+        const allGoals = allGoalsMode()
         return IMPLICIT_GUIDANCE + (allGoals ? ALL_GOALS_GUIDANCE : '') + hardGateGuidance
       },
     })
@@ -2291,6 +2332,10 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         } catch (error) {
           return { kind: 'error' as const, text: `cybernetics: 写入会话模式失败：${String(error)}` }
         }
+        // v0.38: entering cybernetics pins the plan snapshot NOW — not at the
+        // first round launch — so a global settings edit between entry and the
+        // first round can never leak into this session.
+        if (arg === 'on') pinSessionRolesAtEntry(agent, session)
         // The effective mode just flipped: re-advertise the command so the
         // input hint offers the subcommands meaningful in the new state.
         // Redundant on/off stays accepted above — the hint narrows the
@@ -2299,7 +2344,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         return {
           kind: 'success' as const,
           text: arg === 'on'
-            ? 'cybernetics 控制已对本会话开启（ALL-GOALS 路由 + 硬门禁 + 新输入外环插入）。覆盖全局配置；/cybernetics off 可关闭。'
+            ? `cybernetics 控制已对本会话开启（ALL-GOALS 路由：${allGoalsMode() ? '开' : '关'}；硬门禁：${hardGate() ? '开' : '关'}——均取自插件配置；新输入外环插入）。/cybernetics off 可关闭。`
             : 'cybernetics 控制已对本会话关闭：不再注入控制 guidance，硬门禁放行，新输入回归 DSH 原生行为。/cybernetics on 可恢复。',
         }
       }
@@ -2436,22 +2481,35 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
             text: `cybernetics: 预置方案 "${planArg}" 为占位条目（模型组合待填充），本次未应用任何更改。`,
           }
         }
+        // v0.38: the smart toggle is part of the pin — the session carries its
+        // own copy of the global `smartAgentModelSelection` value at pin time,
+        // so a later global toggle never reaches a pinned session.
+        const useSmart = globalSmartOn()
         setSessionRolesOverride(sessionKey, {
           preset: planArg,
           label: overrideLabel,
           roles: overrideRoles,
           appliedAt: new Date().toISOString(),
+          ...(useSmart ? { smart: true } : {}),
         })
         // v0.28.0: publish the same override as an ignorable session record so
         // the projection face (`cyberneticsSessionPlan`) — and through it the
         // client hint bar / pill — reflects the SESSION plan instead of the
         // global `presetPlan`. Display + resume replay only; dispatch keeps
         // reading the in-memory store above.
+        let projectionWriteWarning = ''
         try {
           appendModeRecord(session, ROLES_EVENT_TYPE, {
-            override: { preset: planArg, label: overrideLabel, roles: overrideRoles, appliedAt: new Date().toISOString() },
+            override: { preset: planArg, label: overrideLabel, roles: overrideRoles, appliedAt: new Date().toISOString(), ...(useSmart ? { smart: true } : {}) },
           })
-        } catch { /* display-only: never fail the command over the record */ }
+        } catch (error) {
+          // v0.38: the in-memory pin still applies to this process, but losing
+          // the replayable record means a hot reload silently resurrects the
+          // old global-plan incident. Never fail `use`; DO say so in the receipt.
+          projectionWriteWarning =
+            `\n⚠️ 会话记录写入失败，热重载后将回退全局方案（${error instanceof Error ? error.message : String(error)}）。` +
+            '请修复会话记录写入后重新执行 /cybernetics use。'
+        }
         presetDiag({
           event: 'use-session-apply',
           preset: planArg,
@@ -2463,7 +2521,8 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
           kind: 'success' as const,
           text:
             `已在本会话应用预置方案 "${overrideLabel}"：${formatSessionRolesOverride({ preset: planArg, label: overrideLabel, roles: overrideRoles, appliedAt: '' })}；` +
-            '仅本会话生效（会话结束失效），不修改全局配置。/cybernetics use off 可清除覆盖、回到全局配置。',
+            '仅本会话生效（会话结束失效），不修改全局配置。未覆盖的角色/字段继续跟随全局配置；/cybernetics use off 可清除覆盖、回到全局配置。' +
+            projectionWriteWarning,
         }
       }
       // No argument (or unknown text) = status report.
@@ -2943,57 +3002,72 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         }
       }
 
-      // Flat settings-panel model fields fold into the canonical roles shape:
-      // an unset field leaves its role untouched = inherit the session agent.
-      // All three fields are volatile (task/verify v0.7.7, triage v0.8.2), so
-      // the loader hands back live references — unwrap through readConfigField
-      // ('' = inherit) exactly like the allGoalsMode live ref above.
-      // roles may be volatile (a live reference, pre-0.8.3 configs) or a plain
-      // object (non-volatile since v0.8.4, configured via profile yaml) —
-      // readConfigField handles both shapes: a live ref is unwrapped, a plain
-      // object is returned as-is (hardGate and friends take the same path).
-      const roleOverrides: RolesConfig = { ...readConfigField(config.roles, {} as RolesConfig) }
-      const taskSpec = parseAgentModelSpec(readConfigField(config.taskAgentModel, ''))
-      if (taskSpec) roleOverrides.default = { ...roleOverrides.default, ...taskSpec }
-      const verifySpec = parseAgentModelSpec(readConfigField(config.verifyAgentModel, ''))
-      if (verifySpec) roleOverrides.verify = { ...roleOverrides.verify, ...verifySpec }
-      const triageSpec = parseAgentModelSpec(readConfigField(config.triageAgentModel, ''))
-      if (triageSpec) roleOverrides.triage = { ...roleOverrides.triage, ...triageSpec }
-      // v0.15: flat reasoning-effort fields fold into the same roles shape.
-      // sanitizeReasoningEffort DROPS an invalid stored id (undefined = send
-      // nothing = the model default applies) instead of forwarding corrupt
-      // values; the settings card mirrors this by displaying the effective
-      // (default) selection with a fallback note.
-      const taskEffort = sanitizeReasoningEffort(readConfigField(config.taskAgentReasoningEffort, ''))
-      if (taskEffort) roleOverrides.default = { ...roleOverrides.default, reasoningEffort: taskEffort }
-      const verifyEffort = sanitizeReasoningEffort(readConfigField(config.verifyAgentReasoningEffort, ''))
-      if (verifyEffort) roleOverrides.verify = { ...roleOverrides.verify, reasoningEffort: verifyEffort }
-      const triageEffort = sanitizeReasoningEffort(readConfigField(config.triageAgentReasoningEffort, ''))
-      if (triageEffort) roleOverrides.triage = { ...roleOverrides.triage, reasoningEffort: triageEffort }
-      // v0.25.5 (user ruling 2026-11-11): a `/cybernetics use <id>` session
-      // override wins over the global fields above — applied LAST, per role
-      // and per field, so uncovered roles/fields keep the global value and a
-      // session without `use` behaves exactly as before. In-memory only; the
-      // global fields (and the settings card) are never read-modified here.
-      // v0.38 pinning: the session's plan is resolved from the in-memory
-      // store, then the replayed projection record (survives reloads), and
-      // only when neither exists is the CURRENT global configuration
-      // snapshotted and pinned (= entry-time default). From then on the
-      // global fields / smart toggle no longer reach this session; `use` is
-      // the only way to change the pin.
+      // v0.38 pinning: resolve the session plan through ONE function and call
+      // it again for every launch. The first launch in this tool call therefore
+      // keeps the exact pre-fix behavior, while a background continuation
+      // chain re-reads the in-memory store (and then the replayed projection)
+      // instead of reusing the stale closure captured when the chain started —
+      // a mid-chain `/cybernetics use` now governs round N+1.
       const parentKey = sessionRolesKeyOf(parent)
-      let sessionOverride = getSessionRolesOverride(parentKey) ?? projectedSessionRolesOverride(ctx, parent.session)
-      if (sessionOverride === undefined) {
-        sessionOverride = snapshotGlobalRoles(
-          roleOverrides,
-          readConfigField(config.smartAgentModelSelection, false) === true,
-          readConfigField(config.presetPlan, ''),
-        )
-        try { appendModeRecord(parent.session, ROLES_EVENT_TYPE, { override: sessionOverride }) } catch { /* pin stays in memory */ }
+      const lossEvidenceOf = (pin: { preset: string; label: string; appliedAt?: string }) => ({
+        preset: pin.preset,
+        label: pin.label,
+        ...(pin.appliedAt ? { appliedAt: pin.appliedAt } : {}),
+      })
+      const resolvePinnedSessionPlan = () => {
+        // Flat settings-panel model/effort fields fold into the canonical roles
+        // shape through the single shared helper (foldGlobalRoles, apply scope):
+        // dispatch, the `/cybernetics on` entry pin and the `use` smart snapshot
+        // must never diverge. Unset fields leave their role untouched = inherit
+        // the session agent; sanitizeReasoningEffort DROPS an invalid stored id.
+        const globalRoles: RolesConfig = foldGlobalRoles()
+        const projected = projectedSessionPlan(ctx, parent.session)
+        const memoryPin = getSessionRolesOverride(parentKey)
+        let pin = memoryPin ?? projected?.override ?? undefined
+        if (pin === undefined) {
+          // Last-resort default for sessions that entered through the global
+          // allGoalsMode switch without `/cybernetics on` (whose entry-time pin
+          // lives in the command handler). Persist it as the replayable record;
+          // append failure degrades observability exactly like the pre-fix path.
+          pin = snapshotGlobalRoles(
+            globalRoles,
+            globalSmartOn(),
+            readConfigField(config.presetPlan, ''),
+          )
+          try { appendModeRecord(parent.session, ROLES_EVENT_TYPE, { override: pin }) } catch { /* pin stays in memory */ }
+        }
+        setSessionRolesOverride(parentKey, pin)
+
+        // Lost-use-pin evidence. Canonical evidence travels inside the v0.38
+        // projection state (`use -> snapshot` transition). The read-only legacy
+        // log scan is a compatibility fallback for hot-reload ordering / stale
+        // persisted projection caches: it can still prove that a non-snapshot
+        // pin existed even when the folded face cannot. Evidence never changes
+        // dispatch; it only makes the degradation visible.
+        const pinIsSnapshot = isSnapshotOverride(pin)
+        const history = pinIsSnapshot ? inspectSessionPlanHistory(parent.session) : {}
+        let lostUsePin = projected?.lostUsePin ?? history.lostUsePin
+        const historyUsePin = history.current !== null && history.current !== undefined && !isSnapshotOverride(history.current)
+          ? history.current
+          : undefined
+        if (lostUsePin === undefined && pinIsSnapshot && historyUsePin !== undefined) {
+          lostUsePin = lossEvidenceOf(historyUsePin)
+        }
+        const snapshot = pinIsSnapshot
+        return {
+          pin,
+          smart: pin.smart === true,
+          roles: pinnedRoles(globalRoles, pin),
+          audit: {
+            preset: pin.preset,
+            label: pin.label,
+            ...(snapshot ? { snapshot: true } : {}),
+            ...(snapshot && lostUsePin !== undefined ? { lostUsePin } : {}),
+          },
+        }
       }
-      setSessionRolesOverride(parentKey, sessionOverride)
-      const pinnedSmart = sessionOverride.smart === true
-      const effectiveRoleOverrides = pinnedRoles(roleOverrides, sessionOverride)
+      const initialSessionPlan = resolvePinnedSessionPlan()
+      const effectiveRoleOverrides = initialSessionPlan.roles
 
       // The session's durable objective, as a classification-input fallback
       // for targets that carry none (v0.16 smart selection reads it).
@@ -3005,6 +3079,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
         // falls back to the controller's built-in default).
         roundsPerSubgoal: Math.max(1, Math.floor(readConfigField(config.roundsPerSubgoal, 3))),
         roles: effectiveRoleOverrides,
+        sessionPlan: initialSessionPlan.audit,
         // v0.34: direct-only round timeout (ms). 0/absent = off, and the key
         // stays out of the config object entirely so a round file never shows
         // a phantom "timeout: 0".
@@ -3029,7 +3104,18 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
        * the fallback recorded. Feature off → controllerConfig verbatim.
        */
       const roundConfigFor = async (target: LoopState): Promise<ControllerConfig> => {
-        if (!pinnedSmart) return controllerConfig
+        // Resolve at every LAUNCH. This is the continuation-chain fix: a
+        // background N→N+1 chain can span minutes or hours, and `/cybernetics
+        // use` executed in that window must be read by round N+1 instead of
+        // the closure-captured pin from round N. The synchronous action=round
+        // path launches immediately once, so its behavior is unchanged.
+        const plan = resolvePinnedSessionPlan()
+        const launchConfig: ControllerConfig = {
+          ...controllerConfig,
+          roles: plan.roles,
+          sessionPlan: plan.audit,
+        }
+        if (!plan.smart) return launchConfig
         try {
           const text = [
             target.brief, target.subgoal, target.objective ?? objective,
@@ -3043,24 +3129,24 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
             // ephemeral default — only 'persistent' forces the task-row skip.
             executor: target.executor ?? 'direct',
             taskRoleKey: target.role ?? 'default',
-            explicit: effectiveRoleOverrides,
+            explicit: plan.roles,
             options: catalog.options,
             session: sessionRouteOf(parent),
           })
           // The pure merge only produces rows for roles without explicit
           // provider/model, so spreading them over the folded config cannot
-          // clobber an explicit value; a merged COPY keeps controllerConfig
-          // (and effectiveRoleOverrides) untouched for the next launch.
-          const roles: RolesConfig = { ...effectiveRoleOverrides }
+          // clobber an explicit value; a merged COPY keeps launchConfig (and
+          // plan.roles) untouched for the next launch.
+          const roles: RolesConfig = { ...plan.roles }
           for (const [roleKey, spec] of Object.entries(overrides)) {
             if (spec) roles[roleKey] = { ...roles[roleKey], ...spec }
           }
-          return { ...controllerConfig, roles, smartSelection: audit }
+          return { ...launchConfig, roles, smartSelection: audit }
         } catch (error) {
           // Belt and braces (the pipeline is designed not to throw): record
           // the fallback so the round log stays truthful, keep the round.
           return {
-            ...controllerConfig,
+            ...launchConfig,
             smartSelection: {
               enabled: true, taskClass: 'standard', inputChars: 0, inputPreview: '',
               catalogSize: 0, catalogStatus: 'unavailable', roles: [],
@@ -3263,7 +3349,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
             await foldAndContinueInBackground(handle, settled, target.status === 'cancelled')
             return
           }
-          notifyRoundSettled(parent, target, round, policy)
+          notifyRoundSettled(parent, target, round, policy, sessionPlanNoticeOf(handle.config))
         }).catch(() => { /* result never rejects by contract; belt and braces */ })
         return { round }
       }
@@ -3303,7 +3389,7 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
               running.delete(loop.goalId!)
               await disposeOnce(handle)
             }
-            if (!silent) notifyRoundSettled(parent, loop, handle.round, 'insert')
+            if (!silent) notifyRoundSettled(parent, loop, handle.round, 'insert', sessionPlanNoticeOf(handle.config))
             return
           }
           const { result, decision } = await foldRound(handle.root, handle.round, settled, loop, handle.config)
@@ -3336,10 +3422,10 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
           pauseHostGoal(parent, goals, loop.goalId)
           try { goals.disarm(parent) } catch { /* driver disarming is best-effort */ }
           await publishBoard()
-          if (!silent) notifyPauseDecision(parent, loop, handle.round, decision)
+          if (!silent) notifyPauseDecision(parent, loop, handle.round, decision, sessionPlanNoticeOf(handle.config))
         } catch {
           try { goals.disarm(parent) } catch { /* best-effort */ }
-          notifyRoundSettled(parent, loop, handle.round, 'insert')
+          notifyRoundSettled(parent, loop, handle.round, 'insert', sessionPlanNoticeOf(handle.config))
         }
       }
 
@@ -3774,6 +3860,9 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
             }),
           ),
           appliedAt: new Date().toISOString(),
+          // v0.38: the smart toggle is pinned with the plan — a later global
+          // toggle never reaches this session.
+          ...(globalSmartOn() ? { smart: true } : {}),
         })
         // v0.28.0: publish the auto recommendation into the session-plan
         // projection too (same record shape as the `use <id>` branch) so the
@@ -3900,6 +3989,14 @@ function applyDecision(loop: LoopState, round: number, result: RoundResult, deci
   }
 }
 
+/** v0.38 degradation line carried into round-settled/pause notifications. */
+function sessionPlanNoticeOf(config: ControllerConfig | undefined): string {
+  const loss = config?.sessionPlan?.lostUsePin
+  if (loss === undefined) return ''
+  const original = `${loss.label}（${loss.preset}）`
+  return `\n⚠️ 原 use pin 丢失，已回退全局方案：本会话此前使用 ${original}；本轮实际按 ${config?.sessionPlan?.label ?? '全局快照'} 执行。请重新执行 /cybernetics use 恢复会话方案。`
+}
+
 /**
  * Deliver a completion notice into the session agent's own inbox, so an async
  * round's feedback reaches the session agent even while it is doing something
@@ -3911,7 +4008,7 @@ function applyDecision(loop: LoopState, round: number, result: RoundResult, deci
  * continuation rounds. The `agent/inbox/inserted` relay (v0.13.0) is the
  * safety net for any notice that still lands in a running next-turn queue.
  */
-function notifyRoundSettled(parent: any, loop: LoopState, round: number, policy: 'insert' | 'queue' | 'decision' = 'insert'): void {
+function notifyRoundSettled(parent: any, loop: LoopState, round: number, policy: 'insert' | 'queue' | 'decision' = 'insert', extraNotice = ''): void {
   try {
     const message = {
       id: randomUUID(),
@@ -3919,7 +4016,7 @@ function notifyRoundSettled(parent: any, loop: LoopState, round: number, policy:
       content: [{
         type: 'text',
         text:
-          `<cybernetics_round>\nGoal: ${JSON.stringify(loop.goalId)} (${loop.title ?? ''})\nRound: ${round}\n\n` +
+          `<cybernetics_round>\nGoal: ${JSON.stringify(loop.goalId)} (${loop.title ?? ''})\nRound: ${round}${extraNotice}\n\n` +
           `该 goal 的后台轮已结束。调用 cybernetics { action: "collect", goalId: ${JSON.stringify(loop.goalId)} } 折叠结果，然后按协议处理反馈：向用户总结 / 启动验证轮 / 带缺口启动修正轮。\n</cybernetics_round>`,
       }],
       source: { kind: 'cybernetics', goalId: loop.goalId, round },
@@ -3963,7 +4060,7 @@ function notifyRoundSettled(parent: any, loop: LoopState, round: number, policy:
  * Web client can group these new-style notices separately from the legacy
  * kind 'cybernetics' collect notices.
  */
-export function pauseNoticeText(loop: LoopState, round: number, decision: ControllerDecision): string {
+export function pauseNoticeText(loop: LoopState, round: number, decision: ControllerDecision, extraNotice = ''): string {
   if (decision.action !== 'pause') {
     // 'continue' decisions are silent by design (item ①) — no notice text.
     return ''
@@ -3988,7 +4085,7 @@ export function pauseNoticeText(loop: LoopState, round: number, decision: Contro
     `<cybernetics_round notice="cybernetics-round-notice">\n` +
     `Goal: ${JSON.stringify(loop.goalId)} (${loop.title ?? ''})\n` +
     (preview ? `目标原文: ${preview}\n` : '') +
-    `Round: ${round}\n` +
+    `Round: ${round}${extraNotice}\n` +
     `Decision: pause (reason: ${reason})\n` +
     (note ? `说明: ${note}\n` : '') +
     resumeLine +
@@ -3998,13 +4095,13 @@ export function pauseNoticeText(loop: LoopState, round: number, decision: Contro
 }
 
 /** Deliver the v0.26.0 pause-decision notice (same inbox mechanics as the legacy notice). */
-function notifyPauseDecision(parent: any, loop: LoopState, round: number, decision: ControllerDecision): void {
+function notifyPauseDecision(parent: any, loop: LoopState, round: number, decision: ControllerDecision, extraNotice = ''): void {
   if (decision.action !== 'pause') return
   try {
     const message = {
       id: randomUUID(),
       role: 'user',
-      content: [{ type: 'text', text: pauseNoticeText(loop, round, decision) }],
+      content: [{ type: 'text', text: pauseNoticeText(loop, round, decision, extraNotice) }],
       source: { kind: 'cybernetics-round-notice', notice: 'cybernetics-round-notice', goalId: loop.goalId, round, decision: { action: decision.action, reason: decision.reason } },
     }
     if (parent?.status === 'running' && typeof parent.steer === 'function') {
