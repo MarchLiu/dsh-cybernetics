@@ -12,7 +12,7 @@ import { setRecordAppender } from '../src/projection.ts'
 import { MODE_EVENT_TYPE, MODE_PROJECTION_KEY, cyberneticsModeProjection } from '../src/sessionMode.ts'
 
 // --- fake host ctx with a working projection registry + command registry ----
-function fakeHost({ allGoalsMode = false, hardGate = false } = {}) {
+function fakeHost({ allGoalsMode = false, hardGate = false, sessionScoped = false } = {}) {
   const projections = new Map() // key -> definition
   // state per projection key, folded per session object
   const states = new Map() // key -> Map<session, state>
@@ -48,7 +48,7 @@ function fakeHost({ allGoalsMode = false, hardGate = false } = {}) {
       cb({ ...ctx, commands: { register: (d) => { commands.push(d); return () => {} } } })
     },
   }
-  apply(ctx, { allGoalsMode, hardGate })
+  apply(ctx, { allGoalsMode, hardGate, sessionScoped })
   const makeSession = makeSessionFactoryLocal({ projections, states })
   return { ctx, projections, states, listeners, commands, injections, sections, tools, makeSession }
 }
@@ -155,6 +155,54 @@ function makeSessionFactoryLocal({ projections, states }) {
   gate.fn(a3, { scope: { session: host.childSession('child-1', 'sess-on') } }, () => a3)
   assert.equal(a3.tools.length, 3, 'delegated child: untouched')
   console.log('✓ 3 hard gate: /cybernetics off exempts the session, both layers')
+}
+
+// --- 3b. session-scoped opt-in (v0.38) ---------------------------------------
+// sessionScoped=true keeps hardGate on but makes it opt-in PER SESSION: a
+// session that never ran /cybernetics on is completely inert (no guidance, no
+// assembly filtering, no dispatch deny), while /cybernetics on restores the
+// full v0.9.0 behavior and /cybernetics off disables it again.
+{
+  const host = fakeHost({ hardGate: true, sessionScoped: true })
+  ;(host.rootSession = host.makeSession, host.childSession = (id, p) => host.makeSession(id, p))
+  const section = host.sections.find((s) => s.name === 'tool:cybernetics')
+  const gate = host.listeners.find((l) => l.event === 'system-prompt/assemble')
+  const pre = host.listeners.find((l) => l.event === 'tools/pre-execute')
+  assert.ok(section && gate && pre, 'section + gate listeners registered (hardGate:true, sessionScoped:true)')
+
+  const sess = host.rootSession('sess-scoped')
+  const mkAssembly = () => ({ tools: [{ name: 'bash' }, { name: 'read' }] })
+
+  // (a) no override: never opted in → completely inert despite hardGate.
+  assert.equal(section.text({ agent: { session: sess } }), '', 'no opt-in: no guidance text at all')
+  const a1 = mkAssembly()
+  gate.fn(a1, { scope: { session: sess } }, () => a1)
+  assert.deepEqual(a1.tools.map((t) => t.name), ['bash', 'read'], 'no opt-in: assembly untouched')
+  const d1 = await pre.fn({ agent: { session: sess }, name: 'bash' }, async () => ({ kind: 'allow' }))
+  assert.equal(d1.kind, 'allow', 'no opt-in: pre-execute passes bash through')
+
+  // (b) explicit /cybernetics on → full control: guidance + gate + dispatch.
+  appendModeEvent(host, sess, true)
+  assert.match(section.text({ agent: { session: sess } }), /HARD GATE ACTIVE/, 'opt-in on: hard-gate guidance injected')
+  const a2 = mkAssembly()
+  gate.fn(a2, { scope: { session: sess } }, () => a2)
+  assert.deepEqual(a2.tools.map((t) => t.name), ['read'], 'opt-in on: gate filters the assembly')
+  const d2 = await pre.fn({ agent: { session: sess }, name: 'bash' }, async () => ({ kind: 'allow' }))
+  assert.equal(d2.kind, 'deny', 'opt-in on: pre-execute denies bash')
+
+  // (c) explicit /cybernetics off → inert again, both layers.
+  appendModeEvent(host, sess, false)
+  assert.equal(section.text({ agent: { session: sess } }), '', 'opt-in off: guidance empty again')
+  const a3 = mkAssembly()
+  gate.fn(a3, { scope: { session: sess } }, () => a3)
+  assert.deepEqual(a3.tools.map((t) => t.name), ['bash', 'read'], 'opt-in off: assembly untouched again')
+  const d3 = await pre.fn({ agent: { session: sess }, name: 'bash' }, async () => ({ kind: 'allow' }))
+  assert.equal(d3.kind, 'allow', 'opt-in off: pre-execute passes again')
+
+  // Other sessions stay inert independently of the opted-in one.
+  const other = host.rootSession('sess-scoped-other')
+  assert.equal(section.text({ agent: { session: other } }), '', 'sessionScoped: opt-in is per-session')
+  console.log('✓ 3b sessionScoped: no opt-in inert, /cybernetics on full effect, off inert again')
 }
 
 // --- 4. /cybernetics command: on/off/status ----------------------------------
