@@ -8,6 +8,7 @@
 #     config:
 #       roundsPerSubgoal: 3
 #       implicitTrigger: true
+#       sessionScoped: true
 #       roles:
 #         default: { provider: zai-coding-cn, model: glm-5.3 }
 #         verify:  { provider: zai-coding-cn, model: glm-5.3 }

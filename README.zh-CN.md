@@ -260,6 +260,7 @@ Web 编辑器「插件」页的本插件卡片上直接配置——v0.8.1 起卡
 - **递归深度 / 并行上限**（`roundsPerSubgoal` 整数 ≥1 / `maxConcurrentRounds` 整数 ≥0，volatile）：数字框，回车或失焦保存，留空恢复默认（`unset` 写入）；
 - **roles 高级配置**（`roles`，非 volatile）：profile 配置 yaml 直接维护——见下方小节；
 - **硬控制门**（`hardGate`，v0.8.10 起 volatile）：卡片布尔开关——装配期从顶层 agent 摘除写/执行工具，所有变更经 goal 循环完成；保存即时生效（门禁监听热装卸），无需重启；
+- **会话级启用**（`sessionScoped`，v0.38，非 volatile）：缺省 `false` 保持全局生效；设为 `true` 时只有显式执行过 `/cybernetics on` 的会话才注入协议提示并受硬门约束，未显式开启的会话完全不受影响（即使 `hardGate` 开启），`/cybernetics off` 仍可显式关闭。在 profile 配置中维护，修改后重启宿主生效；
 - **智能选择 Agent 配置**（`smartAgentModelSelection`，v0.16 起 volatile）：卡片布尔开关——每轮启动时按任务内容从实时模型目录为 task/verify/triage 自动选模型（简单任务轻量模型、困难任务顶配）；显式配置的角色模型恒优先，选不到时保持继承并记审计；保存后下一轮 goal 生效——详见「Features → 智能选择 Agent 配置」小节的分类规则表；
 - **预置方案**（`presetPlan` / `presetRecommendation`，v0.17 起 volatile；v0.18.2 起不再有推荐请求模型字段）：卡片下拉（自动推荐 + 八家厂商方案）+ 结果记录——选择方案应用其默认变体的 task/verify/triage 模型与思考强度；「自动推荐」由 session agent 在自己的上下文中经 `preset_recommend` 工具作答（插件零独立 LLM 调用，卡片先显示 pending），作用范围仅三个子 agent 角色，session 配置永不被触碰——详见「Features → 预置方案」小节；
 - **其余门字段**（`gateMode`/`gatedTools`/`gateAllowlist`/`gateAllowlistExtra`/`gateApprovalRelay`，非 volatile）：不进入卡片，请在 profile 配置文档中维护（保存触发插件重载）。`gateMode` 无默认值：未设置 + `hardGate: true` 按 `allowlist` 运行；显式 `denylist` 会被尊重，并带有上文记录的残留风险。
