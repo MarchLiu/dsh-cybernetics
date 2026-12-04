@@ -137,6 +137,15 @@ export interface Config extends ControllerConfig {
    * `agents.roots()`) are unaffected and keep full tool access.
    */
   hardGate?: boolean
+  /**
+   * Session-scoped enablement (v0.38, default false). With true, only a
+   * session that explicitly ran `/cybernetics on` injects the protocol
+   * guidance and is subject to the hard gate; a session that never opted in
+   * is completely unaffected (even with hardGate on). An explicit
+   * /cybernetics off still opts that session out. Non-volatile: maintain it
+   * in the profile config; a host restart applies an edit.
+   */
+  sessionScoped?: boolean
   /** Tool names hidden from gated agents (default ['bash', 'edit', 'write']). */
   gatedTools?: string[]
   /**
@@ -386,6 +395,15 @@ export const Config = z.object({
    * registerGuidanceSection re-derive pattern.
    */
   hardGate: z.boolean().default(false).volatile().description('硬控制门（默认关闭，需显式开启）：开启后装配期从顶层 session agent 摘除执行工具，所有改动必须经 cybernetics goal + task agent。设置卡片可开关，保存后即时生效（热装卸门禁监听），无需重启宿主。'),
+  /**
+   * Session-scoped opt-in (v0.38, default false). With true, only a session
+   * that explicitly ran `/cybernetics on` injects the protocol guidance and
+   * is subject to the hard gate; a session that never opted in is completely
+   * unaffected even when hardGate is on. An explicit /cybernetics off still
+   * disables that session. Non-volatile (profile config document): a host
+   * restart applies an edit.
+   */
+  sessionScoped: z.boolean().default(false).description('会话级启用（v0.38，缺省 false=全局生效）：设为 true 时，只有显式执行过 /cybernetics on 的会话才注入协议提示并受硬门约束；未显式开启的会话完全不受影响（即使 hardGate 开启）。/cybernetics off 仍可显式关闭。非 volatile：在 profile 配置中维护，修改后重启宿主生效。'),
   /**
    * v0.30.0 sidebar auto-open toggles. Client-only behavior flags: they are
    * read LIVE by the browser half (`lib/client.js` sidebar watcher) from the
@@ -1166,8 +1184,19 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
   // the global allGoalsMode volatile decides. Read at every use point — both
   // the override (session projection) and the global (volatile live ref) can
   // change while the host runs.
+  // v0.38 session-scoped opt-in: with sessionScoped=true a session that never
+  // explicitly ran /cybernetics on is INACTIVE at every consumer — no protocol
+  // guidance, no hard gate, and the input/notice relays treat it as off. An
+  // explicit override always wins (true keeps it on, false keeps it off), so
+  // sessionScoped=false reproduces the pre-v0.38 behavior exactly.
+  const sessionScoped = (): boolean => readConfigField(config.sessionScoped, false) === true
+  const activeForSession = (session: unknown): boolean => {
+    const override = modeOverrideOf(ctx, session)
+    if (override !== null) return override
+    return !sessionScoped()
+  }
   const enabledFor = (session: unknown): boolean =>
-    effectiveEnabled(ctx, session, allGoalsMode())
+    activeForSession(session) && effectiveEnabled(ctx, session, allGoalsMode())
   const disposers: Array<() => void> = []
 
   /**
@@ -1281,6 +1310,8 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
     //          regardless of the global allGoalsMode;
     //   none → the global allGoalsMode volatile decides ALL-GOALS inclusion,
     //          exactly the pre-v0.9.0 behavior for un-overridden sessions.
+    //   v0.38: with sessionScoped=true the `none` case is INACTIVE instead —
+    //          only an explicit /cybernetics on activates the session.
     const gateMode = resolveGateMode(config, hardGate())
     const hardGateGuidance = hardGate()
       ? (gateMode === 'allowlist' ? HARD_GATE_GUIDANCE_ALLOWLIST : HARD_GATE_GUIDANCE_DENYLIST)
@@ -1291,7 +1322,10 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       text: (context: any) => {
         const session = context?.agent?.session
         const override = modeOverrideOf(ctx, session)
-        if (override === false) return ''
+        // v0.38: an un-opted-in session under sessionScoped=true gets NOTHING
+        // (no IMPLICIT_GUIDANCE, no ALL-GOALS, no hard-gate wording) — the
+        // same empty text an explicit off produces.
+        if (!activeForSession(session)) return ''
         // v0.11.0 plan precedence (docs/plan-precedence.md §4.3): plan mode
         // outranks cybernetics — the whole segment (including the hard-gate
         // wording, conflict C3) is replaced by the plan protocol. Same
@@ -1358,7 +1392,9 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       // the gate passes UNFILTERED, tools included verbatim. Without an
       // override the gate applies exactly as configured (hardGate is
       // independent of allGoalsMode, so a null override changes nothing).
-      if (modeOverrideOf(ctx, (scope as any)?.session) === false) return next()
+      // v0.38: under sessionScoped=true an un-opted-in session is inactive
+      // too, so it passes exactly like an explicit off.
+      if (!activeForSession((scope as any)?.session)) return next()
       // v0.11.0 plan precedence (docs/plan-precedence.md §4.3-硬门, user
       // ruling 2026-11-05): a plan-active session gets the gate PASSED
       // THROUGH per-request — plan discipline is carried by guidance +
@@ -1392,7 +1428,8 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       if (!isGatedAgent(exec?.agent)) return next()
       // v0.9.0: the dispatch-layer gate honors the same per-session override
       // as the assembly filter — an explicit off is never denied here.
-      if (modeOverrideOf(ctx, exec?.agent?.session) === false) return next()
+      // v0.38: under sessionScoped=true an un-opted-in session also passes.
+      if (!activeForSession(exec?.agent?.session)) return next()
       // v0.11.0 plan precedence (§4.3-硬门): plan-active sessions are never
       // denied — same per-request exemption as the assembly filter.
       if (planWanted(ctx, exec?.agent?.session)) return next()
@@ -1510,6 +1547,9 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       const createdDisposer = ctx.on('agent/created', (payload: any) => {
         const agent = payload?.agent
         if (!isDelegatedChild(agent)) return
+        // v0.38 sessionScoped: a session that never opted in stays untouched —
+        // do not flip its delegated children's approval policy either.
+        if (!activeForSession(topLevelAgentOf(agent)?.session)) return
         try {
           agent.session.append('approval/policy', { policy: 'ask' })
         } catch {
@@ -1665,6 +1705,9 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
           relayLog(req.agent, 'next-passthrough', 'next', Date.now())
           return next()
         }
+        // v0.38 sessionScoped: a non-opted-in session keeps the native
+        // fail-closed chain (no relay prompt in a session that never opted in).
+        if (!activeForSession(root?.session)) return next()
         const outcome = await relayToSessionAgent(req, root)
         return outcome === undefined ? next() : outcome
       }, { prepend: true })
