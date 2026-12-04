@@ -4,6 +4,22 @@
 > 当下的功能与使用方式以 [README.md](../README.md) 为准；协议细节见 [protocol.md](protocol.md)。
 > 约定：`src/` 改动需宿主重载生效；`lib/client.js` 改动需重启宿主（客户端模块图在宿主启动时构建）并刷新浏览器；`workflows/round.js` 改动热生效。
 
+## v0.39（2026-12-04）：sessionScoped 硬门按会话 opt-in（PR #1 合并）+ v0.38 session-plan-pin 发布归并
+
+**版本归并说明**：`0.38.0` 的版本号此前已被本地 session-plan-pin 特性占用（见下条 v0.38），而上游 PR #1 的 sessionScoped 也自称 v0.38；用户裁定合并 PR #1 后统一发布为 **v0.39.0**，本条目同时收录两块内容。session-plan-pin 的完整设计与测试细节见下方 v0.38 条目，此处不再重复。
+
+**sessionScoped（PR #1，作者 lss）**：新增 non-volatile 配置字段 `sessionScoped`（缺省 `false`）：
+- `false`：完全保持 v0.38 之前的全局行为——`hardGate` 开启即对所有会话生效；
+- `true`：硬门降级为**按会话 opt-in**——只有显式执行过 `/cybernetics on` 的会话才注入协议提示并受硬门约束（assembly 过滤 + pre-execute 拒绝双层）；从未 opt-in 的会话完全不受影响（即使 `hardGate` 开启）：无 guidance 注入、无工具过滤、无 dispatch 拒绝。`/cybernetics off` 仍可显式关闭已开启的会话，且显式 on/off override 永远优先。input/notice relay 遵守同一份激活判定。该字段在 profile 配置中维护，修改后需重启宿主生效。
+
+**行为变化（如实记录，审查确认的事实）**：`sessionScoped=true` 时，显式 `/cybernetics off` 的会话（以及从未 opt-in 的会话）在两层硬门上都按「未激活」原样放行——这意味着此类会话**不再享有硬门语境下的子代理审批透传保护语义的反面约束**，即硬门对这些会话既不限制也不介入，工具调用完全按宿主原生权限模型执行。这与 v0.9.0 时代显式 off 的豁免语义一致，但在 `sessionScoped=true` 下豁免面从「显式 off 的少数会话」扩大到「所有未 opt-in 的会话」——开启该开关前请确认这是你想要的安全姿态。
+
+**合并方式**：GitHub PR #1（`lxp修改` 分支）以 merge commit 方式合并（`f7af51f`），随后与本地未推送的 v0.38 session-plan-pin commit（`cc514ca`）在本地汇合为 merge commit `be247d4`；两特性在 `src/index.ts`/`src/sessionRoles.ts` 有大面积同区编辑但文本合并无冲突，`npx tsc --noEmit` 通过。
+
+**测试**：PR 自带的 `test/v09-session-mode.mjs` §3b（三态 pin：未 opt-in 完全惰性 / 显式 on 恢复全量硬门 / 显式 off 再次惰性，且 opt-in 按会话独立）与 session-plan-pin 的全部 v38 测试在同一棵合并树上并存通过；合并后全量离线回归 35/35 测试文件 exit 0（含 `v09-session-mode`、`v38-session-plan-pin`、`v38-hot-reload-pin`）。
+
+**生效手段**：`sessionScoped` 为 non-volatile 配置——profile 配置修改后重启宿主生效；`src/` 改动部分保存触发宿主 watch 重载。
+
 ## v0.38（2026-12-01）：会话角色方案 durable pin——热重载恢复、续轮重读、丢 pin 显式标注
 
 **问题**：`/cybernetics use <id>` 的会话级方案只活在进程内存；热重载后派发链静默回退全局方案，且 `snapshotGlobalRoles` 一旦把全局快照写回会话记录，原来的 use pin 就在投影历史里被覆盖，事后无法分辨「用户有意选择全局」还是「use pin 丢失」。同时后台 continuation 链在首轮工具调用时捕获角色闭包，中途执行 `use` 不会影响 N+1 轮；`pinnedRoles` 又把未覆盖角色清空为 session-agent 继承，违背 v0.25.5 文档化「未覆盖角色/字段继续跟随全局」直觉。
