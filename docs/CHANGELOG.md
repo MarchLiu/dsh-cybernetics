@@ -4,6 +4,23 @@
 > 当下的功能与使用方式以 [README.md](../README.md) 为准；协议细节见 [protocol.md](protocol.md)。
 > 约定：`src/` 改动需宿主重载生效；`lib/client.js` 改动需重启宿主（客户端模块图在宿主启动时构建）并刷新浏览器；`workflows/round.js` 改动热生效。
 
+## v0.39.1（2026-12-14）：修复模型下拉回归——宿主 catalog RPC 迁移到 `remote.models` 命名空间
+
+**回归（用户报告）**：设置卡里 task/verify/triage 三个模型字段又退化成纯文本输入——没有下拉、没有可选模型列表，只能手工输入模型 ID。
+
+**根因（宿主源码核实）**：v0.8.3 的目录读取只探测 `remote.session.modelCatalog()`。宿主在 api-settings-controller 拆分中把模型目录 RPC 迁到了 `models` 命名空间（`@deepseek-ai/dsh-api-settings-controller` 的 `ModelController`，`namespace: 'models'`，方法 `catalog()`；官方子智能体设置页 `dsh-client-ui-settings-subagent` 与会话模型选择器 `dsh-client-ui-model-selection` 如今都读 `ctx.remote.models.catalog()`，响应形状与旧接口完全一致 `{ ok, value: { groups, failures } }`）。拆分后的宿主 session 命名空间里**根本没有** `modelCatalog` 方法——typeof 探测恒为 false，catalogStore 从未创建，datalist 永不挂载，字段回落为裸文本输入。这精确复现了用户看到的现象。
+
+**修复（lib/client.js，双面兼容）**：
+- **目录 store 改为 fetcher 泛化**：`load()` 接受原始 fetcher 函数（新面 `remote.models.catalog` 绑定闭包）或 legacy session 命名空间对象（旧面 `.modelCatalog()`），两者归一为同一个取数闭包；归一失败的入参**永不替换**已可用的 fetcher（命名空间消失退化为「持有目录不变」，而不是把 store 打死）。
+- **store 无条件创建**，失效事件总线（`llm/adapters-updated`、`llm/models-updated`、`settings/document-updated`、`credentials/*`、`connection/reset`）对面孔无关地只接一次——晚到的面孔直接继承总线。
+- **面孔一（legacy）**：照旧在 effect 链里同步探测 `remote.session.modelCatalog`——pre-split 宿主行为逐字节不变。
+- **面孔二（current）**：专用**子 fiber** `ctx.inject(['remote.models'], …)`（betterSidebar/commandUi 同款模式）。inject 条目是读服务的必要声明，而声明的服务无实现时 fiber 只是保持 inactive——pre-split 宿主没有 `models` 命名空间，子 fiber 安静停驻，legacy 面独力承载，主模块**绝不**因为缺命名空间而整组停活（这正是它不进模块级 inject 数组的原因）。过渡宿主两面并存时 models 面按挂载次序胜出（数据相同，无所谓）。
+- **零兼容面**：两张脸都没有时 store 保持 fetcher-less idle，设置卡按文档化的 OPTIONAL 契约退化为纯文本输入，配置里的自定义模型值原样显示、原样保留，不抛错、不误报。
+
+**测试**：`test/v302-model-catalog-refresh.mjs` 新增 (14)–(17) 回归钉——(14) 拆分宿主形状（session 无 modelCatalog + models.catalog 存在）：恰好一次 models 面取数、零 session 面参与、模型输入挂出 datalist 且目录模型可选；(15) 过渡宿主双面并存：legacy 先取、models 接管追尾取数，coalesce 不丢触发；(16) pre-split 宿主无 models 命名空间：子 fiber 停驻、legacy 面行为不变；(17) 双面皆无：纯文本退化、自定义值原样显示。harness 新增 `ctx.inject` mock（按真实 cordis 语义：缺实现的服务 fiber 不激活；激活时 scope 继承父上下文）。`test/v31-sidebar-tabs.mjs` 的子 fiber 声明清单钉同步纳入 `['remote.models']`（并顺带验证：模块主 apply 在 `remote.models` 永不到来时依然完整激活）。v03 全量 75 项、v15/v16/v17/v22 模型相关套件、v302 全部 17 项、v31 全部通过；tsc 错误数与基线逐条相同（39 项均为该工作区既有的 typings 缺失噪音，与本次改动无关）。
+
+**生效手段**：`lib/client.js` 改动——按文件头约定需**重启宿主**（客户端模块图在宿主启动时构建）并刷新浏览器后生效。
+
 ## v0.39（2026-12-04）：sessionScoped 硬门按会话 opt-in（PR #1 合并）+ v0.38 session-plan-pin 发布归并
 
 **版本归并说明**：`0.38.0` 的版本号此前已被本地 session-plan-pin 特性占用（见下条 v0.38），而上游 PR #1 的 sessionScoped 也自称 v0.38；用户裁定合并 PR #1 后统一发布为 **v0.39.0**，本条目同时收录两块内容。session-plan-pin 的完整设计与测试细节见下方 v0.38 条目，此处不再重复。

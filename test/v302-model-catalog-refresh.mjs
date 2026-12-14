@@ -70,7 +70,15 @@ const formOf = (snap) => ({
   mutate: async () => true,
 })
 
-async function loadHarness({ payload } = {}) {
+// v0.39.1: the catalog RPC moved namespaces with the api-settings-controller
+// split. Harness options pin both faces:
+//   noSessionFace  true = current host shape — the session namespace exists
+//                  but carries NO modelCatalog method (the v0.8.3 wiring's
+//                  blind spot that produced the「只能输入文本」regression);
+//   models         the remote.models namespace object ({ catalog }); absent =
+//                  pre-split host where the namespace does not exist at all
+//                  and the child fiber must park harmlessly.
+async function loadHarness({ payload, noSessionFace = false, models } = {}) {
   const client = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
   let loaded
   globalThis.window = { __ModuleLoader__: { load: (m) => { loaded = m } } }
@@ -106,22 +114,38 @@ async function loadHarness({ payload } = {}) {
     return () => {}
   }
   let calls = 0
+  let modelCalls = 0
   let current = payload ?? CATALOG_BEFORE
   let failure = null
   let gate = null
-  const session = {
-    modelCatalog: async () => {
-      calls += 1
-      if (gate) await gate.promise
-      if (failure) throw failure
-      return current
+  const catalogImpl = async () => {
+    if (gate) await gate.promise
+    if (failure) throw failure
+    return current
+  }
+  const session = noSessionFace
+    ? {}
+    : {
+      modelCatalog: async () => {
+        calls += 1
+        return catalogImpl()
+      },
+    }
+  // v0.39.1: the models face counts its own fetches — the faces must never
+  // be confused for each other.
+  const modelsNs = models === undefined ? undefined : {
+    catalog: async () => {
+      modelCalls += 1
+      return catalogImpl()
     },
   }
   // Deterministic clock for the focus-refresh throttle.
   const clock = { now: 1_700_000_000_000 }
   const realNow = Date.now
   Date.now = () => clock.now
-  mod.apply({
+  const remote = { $on: on(remoteListeners), session }
+  if (modelsNs !== undefined) remote.models = modelsNs
+  const ctxMock = {
     effect: (fn) => fn(),
     on: on(ctxListeners),
     locale: {
@@ -134,9 +158,22 @@ async function loadHarness({ payload } = {}) {
     },
     slots: { inject: (_n, cb) => cb(), register: (spec, view) => { registered.push({ spec, view }) } },
     sessions: {},
-    remote: { $on: on(remoteListeners), session },
+    remote,
     configForms: { get: () => undefined, whileServed: (_ns, register) => { register(new Set()); return () => {} } },
-  })
+    // v0.39.1: the cordis child-fiber seam. Fidelity to real cordis: a fiber
+    // whose declared service has no implementation stays INACTIVE (its apply
+    // never runs); when it does run, the scope inherits the parent context —
+    // passing the same mock object reproduces both.
+    inject: (deps, fn) => {
+      const missing = (deps ?? []).filter((dep) => {
+        if (dep === 'remote.models') return modelsNs === undefined
+        return true // unknown declarations in this mock = missing
+      })
+      if (missing.length > 0) return undefined
+      return fn(ctxMock)
+    },
+  }
+  mod.apply(ctxMock)
   await settle()
   const seat = registered.find((e) => e.spec.name === 'plugins.item')
   assert.ok(seat, 'plugins.item seat registered')
@@ -185,6 +222,7 @@ async function loadHarness({ payload } = {}) {
   return {
     dicts, t, render, text, input, select, datalist, catalogStore, seat,
     calls: () => calls,
+    modelCalls: () => modelCalls,
     setPayload: (next) => { current = next },
     setFailure: (error) => { failure = error },
     setGate: (next) => { gate = next },
@@ -505,6 +543,84 @@ async function loadHarness({ payload } = {}) {
   }
   h.restore()
   console.log('✓ v302 (13) a hung fetch times out into a failed refresh (held directory kept)')
+}
+
+// (14) v0.39.1 regression pin — current host shape: the session namespace
+//      exists but carries NO modelCatalog (the api-settings-controller split
+//      moved the RPC to remote.models.catalog). The store must be fed by the
+//      models face through its child fiber: exactly one catalog fetch at
+//      activation, zero session-face involvement, and the model input gains
+//      the datalist — the「只能输入文本」regression cannot reproduce.
+{
+  const h = await loadHarness({ noSessionFace: true, models: {} })
+  assert.equal(h.calls(), 0, 'legacy session face never consulted on a split host')
+  assert.equal(h.modelCalls(), 1, 'exactly one remote.models.catalog fetch at activation')
+  const snap = h.catalogStore.getSnapshot()
+  assert.equal(snap.status, 'ready', 'catalog ready through the models face')
+  assert.ok(snap.options.length > 0, 'dropdown options flattened from the models catalog')
+  const form = formOf(baseConfig({ taskAgentModel: '' }))
+  const tree = h.render({ form })
+  await settle()
+  const input = h.input(tree, 'settings.taskAgentModel')
+  assert.ok(input, 'model input rendered')
+  assert.ok(input.props.list, 'datalist bound — the field is NOT a bare text input')
+  const list = h.datalist(tree, input.props.list)
+  assert.ok(list, 'datalist element mounted')
+  assert.ok(
+    (Array.isArray(list.props.children) ? list.props.children : [list.props.children]).some(
+      (opt) => opt && opt.props && opt.props.value === 'zai-coding-cn/glm-5.3-flash'),
+    'catalog models selectable through the datalist',
+  )
+  h.restore()
+  console.log('✓ v302 (14) v0.39.1: models-namespace face feeds the store on split hosts (regression pin)')
+}
+
+// (15) v0.39.1 — transitional host shape: BOTH faces exist. The legacy face
+//      attaches first (synchronous effect), the models child fiber replaces
+//      the fetcher, and the queued trailing fetch lands on the models face —
+//      one coalesced pair, never a dropped trigger.
+{
+  const h = await loadHarness({ models: {} })
+  await settle()
+  await settle()
+  assert.equal(h.calls(), 1, 'legacy face fetched first')
+  assert.equal(h.modelCalls(), 1, 'models face took over the trailing fetch')
+  assert.equal(h.catalogStore.getSnapshot().status, 'ready', 'catalog ready with both faces present')
+  h.restore()
+  console.log('✓ v302 (15) v0.39.1: both faces present → models face wins by attachment order')
+}
+
+// (16) v0.39.1 — pre-split host shape: no models namespace at all. The child
+//      fiber parks (inject mock never invokes), the legacy face alone carries
+//      the store, and nothing crashes.
+{
+  const h = await loadHarness()
+  assert.equal(h.calls(), 1, 'legacy session face still carries pre-split hosts')
+  assert.equal(h.modelCalls(), 0, 'no models face on a pre-split host')
+  assert.equal(h.catalogStore.getSnapshot().status, 'ready', 'catalog ready through the legacy face alone')
+  h.restore()
+  console.log('✓ v302 (16) v0.39.1: no models namespace → child fiber parks, legacy face unaffected')
+}
+
+// (17) v0.39.1 — neither face (degenerate host): the store stays fetcher-less,
+//      status never leaves idle, and the card degrades to text-only inputs
+//      without throwing — exactly the documented OPTIONAL-face contract.
+{
+  const h = await loadHarness({ noSessionFace: true })
+  await settle()
+  assert.equal(h.calls(), 0)
+  assert.equal(h.modelCalls(), 0)
+  const snap = h.catalogStore.getSnapshot()
+  assert.equal(snap.status, 'idle', 'no face → no fetch, no error state')
+  const form = formOf(baseConfig({ taskAgentModel: 'custom/model' }))
+  const tree = h.render({ form })
+  await settle()
+  const input = h.input(tree, 'settings.taskAgentModel')
+  assert.ok(input, 'model input still renders')
+  assert.equal(input.props.list, undefined, 'no datalist without a catalog — text-only fallback intact')
+  assert.equal(input.props.value, 'custom/model', 'a configured custom value displays verbatim')
+  h.restore()
+  console.log('✓ v302 (17) v0.39.1: neither face → text-only degradation, no crash')
 }
 
 console.log('v302-model-catalog-refresh: all checks passed')

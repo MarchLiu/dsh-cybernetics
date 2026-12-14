@@ -204,9 +204,11 @@ const GOAL = (id, extra = {}) => Object.assign({
 {
   const host = makeHost()
   factory.apply(host.ctx)
-  assert.deepEqual(host.injectCalls, [['betterSidebar'], ['commandUi']],
-    'the sidebar integration declares betterSidebar through ctx.inject')
-  assert.equal(host.deferred.length, 2, 'both child fibers wait for their service')
+  // v0.39.1: the model-catalog models-namespace face is a third child fiber
+  // (declared first — apply wires it before the sidebar/commandUi regions).
+  assert.deepEqual(host.injectCalls, [['remote.models'], ['betterSidebar'], ['commandUi']],
+    'the catalog models face + sidebar integration + commandUi declare through ctx.inject')
+  assert.equal(host.deferred.length, 3, 'all child fibers wait for their service')
   assert.equal(host.errors.length, 0, 'no throw while the service is absent')
   assert.equal(host.registers.length, 0)
   assert.throws(() => { void host.ctx.betterSidebar }, /without inject/,
