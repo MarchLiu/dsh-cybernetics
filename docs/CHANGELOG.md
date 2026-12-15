@@ -4,6 +4,20 @@
 > 当下的功能与使用方式以 [README.md](../README.md) 为准；协议细节见 [protocol.md](protocol.md)。
 > 约定：`src/` 改动需宿主重载生效；`lib/client.js` 改动需重启宿主（客户端模块图在宿主启动时构建）并刷新浏览器；`workflows/round.js` 改动热生效。
 
+## v0.39.2（2026-12-15）：致命修复——切换预置方案会拖垮宿主进程（未捕获异常）
+
+**崩溃（用户报告 + 插件自诊断日志双证）**：在设置卡片切换预置方案后 `dsh web` 以 `fatal load failure` 退出。`/tmp/dsh-cyb-preset-diag.jsonl` 记录到：每次 boot 的 `settings` 探测都是 `entry: ok / root: threw "cannot get property \"root\" without inject"`，崩溃前一刻恰好是 `volatile-update`（`willHandle: true`），重启后再无 fatal。
+
+**根因**：`loader/volatile-update` 处理器以 `void handlePresetSelection(plan)` 发起异步处理（fire-and-forget，异常不会回流到事件总线）；其中 `settingsMutate()` 构造 scope 列表时，`root` 那一项**在构造数组时**就解引用了两次 `ctx.root`，位置在后续 `try` 块之外。Cordis 0.3 对任何未 `inject` 的上下文属性读取都会抛 `cannot get property ... without inject`，因此该异常既躲过了 `settingsMutate` 内部的 try/catch，也躲过了 `handlePresetSelection` 的 catch（它在 await 点之后才生效），最终成为未捕获异常并终止宿主。这不是新的注入契约问题——诊断日志早已显示 root scope 每次都 threw，只是 v0.17.1 的探测路径一直在 try/catch 内，而 v0.17.1 加的 fallback 写法漏在了外面。
+
+**修复（`src/index.ts`，两处，均已加 FATAL-GUARD 注释）**：
+- **root scope 改为惰性读取**：`ctx.root` 只在真正探测该 scope 时才访问，且整个 getter 包在 `try/catch` 内，取不到即返回 `undefined`，由 entry scope 承担（诊断日志显示 entry scope 的 `settings` 一向解析成功，root 只是 fallback）。
+- **监听器兜底**：`void handlePresetSelection(plan).catch(...)` 把任何逸出失败记为 warn + 诊断行（`preset-handler-threw`），一次设置卡片点击再也不会拖垮宿主进程。
+
+**测试**：`test/v17-model-presets.mjs` 新增 (14)——用一个「读任何未注入属性都抛 `cannot get property ... without inject`」的 Cordis 式守卫 ctx，断言：监听器同步不抛、无 unhandled rejection、且方案仍经 entry scope 正常写入（模型 ops 落地、记录 status `ok`）。该用例已在旧代码上复现失败（unhandled rejection = 1），修复后通过。全量 `npm test` 通过。
+
+**生效手段**：仅 `src/` 改动——重启宿主后生效（已重启验证）。
+
 ## v0.39.1（2026-12-14）：修复模型下拉回归——宿主 catalog RPC 迁移到 `remote.models` 命名空间
 
 **回归（用户报告）**：设置卡里 task/verify/triage 三个模型字段又退化成纯文本输入——没有下拉、没有可选模型列表，只能手工输入模型 ID。

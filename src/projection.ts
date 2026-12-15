@@ -28,7 +28,6 @@ import { appendFileSync, existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import type { GoalRevisionSource, LoopState } from './controller.ts'
 import type { AgentsModelAudit, GoalModelsMirror } from './schemas.ts'
 
@@ -420,7 +419,18 @@ const published = new WeakMap<object, string>()
 /** Record appender seam. */
 export type RecordAppender = (session: unknown, type: string, data: unknown) => unknown
 
-const MODULE_SPECIFIER = '@deepseek-ai/dsh-session'
+/**
+ * Ordered module specifiers that may carry `appendPluginRecord`, newest host
+ * layout first. Upstream moved `Session`/`SessionStore`/`appendPluginRecord`
+ * out of `@deepseek-ai/dsh-session` into `@deepseek-ai/dsh-session-store` in
+ * 0.2.3; a 0.2.2- host still resolves the former. Static imports are gone on
+ * purpose: importing either specifier eagerly would SyntaxError on the host
+ * generation that does not export the symbol, so every candidate loads
+ * dynamically and is accepted only when the export is a function.
+ */
+const MODULE_SPECIFIERS = ['@deepseek-ai/dsh-session-store', '@deepseek-ai/dsh-session'] as const
+/** Specifier recorded in debug lines (the newest-preferred one). */
+const MODULE_SPECIFIER = MODULE_SPECIFIERS[0]
 /** Directory (inside a workspace root) that receives the record. */
 export const DEBUG_DIR = '.cybernetics'
 /** File name of the resolution/publish record. */
@@ -436,28 +446,40 @@ function truncate(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`
 }
 
-/** Outcome of resolving the host's own copy of `@deepseek-ai/dsh-session`. */
-export interface HostSessionResolution {
-  /** Entry script the host resolution started from (`process.argv[1]`). */
-  argv1: string | undefined
-  /** File this module's static import binds to (its own copy). */
-  ownPath: string | undefined
-  /** File the host's entry script resolves `@deepseek-ai/dsh-session` to. */
-  hostPath: string | undefined
-  /**
-   * True when the host copy is a DIFFERENT file from this module's static
-   * import. Diagnostic only: both dynamic candidates are loaded regardless
-   * (a same-file resolution never proved the Session brand matched).
-   */
-  needsHostImport: boolean
+/** One specifier's host-side resolution outcome. */
+export interface HostSpecifierResolution {
+  /** The module specifier that was resolved. */
+  specifier: string
+  /** File the host's entry script resolves this specifier to. */
+  hostPath?: string
   /** The base that actually resolved (differs from `argv1` for a launcher symlink). */
   resolvedFrom?: string
   /** Resolution failure text (diagnostics only, never payload data). */
   error?: string
 }
 
+/** Outcome of resolving the host's own copy of the session modules. */
+export interface HostSessionResolution {
+  /** Entry script the host resolution started from (`process.argv[1]`). */
+  argv1: string | undefined
+  /**
+   * True when at least one specifier resolved to a DIFFERENT file than the
+   * same specifier resolved from this module. Diagnostic only: every dynamic
+   * candidate is loaded regardless.
+   */
+  needsHostImport: boolean
+  /** Per-specifier host resolution outcomes, in MODULE_SPECIFIERS order. */
+  specifiers: HostSpecifierResolution[]
+  /** First specifier's host path (kept for log/debug compatibility). */
+  hostPath?: string
+  /** First specifier's resolvedFrom base. */
+  resolvedFrom?: string
+  /** Combined resolution failure text (diagnostics only). */
+  error?: string
+}
+
 /**
- * Resolve the host's copy of `@deepseek-ai/dsh-session` WITHOUT importing it.
+ * Resolve the host's copy of the session-record module WITHOUT importing it.
  *
  * Why this is load-bearing: the plugin is loaded through the profile's
  * `node_modules` (a symlink), while the running host keeps its Session class
@@ -468,6 +490,7 @@ export interface HostSessionResolution {
  * `plugin:cybernetics/goals` event lands, and the「目标」tab silently falls
  * back to dsh-goal's single slot.
  *
+ * Each specifier in MODULE_SPECIFIERS is tried (newest host layout first).
  * Resolution starts from the host's entry script (`process.argv[1]`), which is
  * how the host itself finds the module — but node keeps `argv[1]` as the
  * INVOKED path, and `dsh` is normally started through a launcher symlink
@@ -494,38 +517,53 @@ export function resolveHostSessionCopy(
       // Not a readable file: nothing to follow, the entry base stays alone.
     }
   }
-  let ownPath: string | undefined
-  let ownError: string | undefined
-  try {
-    // `require.resolve` returns the realpath, exactly like the ESM resolver
-    // that bound this module's static import — so the two are comparable.
-    ownPath = createRequire(selfUrl).resolve(MODULE_SPECIFIER)
-  } catch (cause) {
-    ownError = `own copy: ${errorText(cause)}`
-  }
-  let hostPath: string | undefined
-  let resolvedFrom: string | undefined
-  const failures: string[] = []
-  for (const base of bases) {
+  // Own-copy resolution per specifier (from this module), used only for the
+  // needsHostImport diagnostic — there is no static import to compare against.
+  const ownRequire = createRequire(selfUrl)
+  const ownPaths = new Map<string, string | undefined>()
+  for (const specifier of MODULE_SPECIFIERS) {
     try {
-      hostPath = createRequire(base).resolve(MODULE_SPECIFIER)
-      resolvedFrom = base
-      break
-    } catch (cause) {
-      failures.push(`${base}: ${errorText(cause)}`)
+      ownPaths.set(specifier, ownRequire.resolve(specifier))
+    } catch {
+      ownPaths.set(specifier, undefined)
     }
   }
-  const needsHostImport = hostPath !== undefined && hostPath !== ownPath
-  // Only a hard failure is an `error`: an unresolvable INVOKED path followed by
-  // a successful realpath (the launcher symlink) is the normal host shape.
-  const problems = [...(ownError !== undefined ? [ownError] : []), ...failures]
+  const specifiers: HostSpecifierResolution[] = []
+  let needsHostImport = false
+  const failures: string[] = []
+  for (const specifier of MODULE_SPECIFIERS) {
+    let hostPath: string | undefined
+    let resolvedFrom: string | undefined
+    const specFailures: string[] = []
+    for (const base of bases) {
+      try {
+        hostPath = createRequire(base).resolve(specifier)
+        resolvedFrom = base
+        break
+      } catch (cause) {
+        specFailures.push(`${base}: ${errorText(cause)}`)
+      }
+    }
+    const ownPath = ownPaths.get(specifier)
+    if (hostPath !== undefined && hostPath !== ownPath) needsHostImport = true
+    if (hostPath === undefined) failures.push(...specFailures.map((f) => `${specifier}: ${f}`))
+    specifiers.push({
+      specifier,
+      ...(hostPath !== undefined ? { hostPath } : {}),
+      ...(resolvedFrom !== undefined ? { resolvedFrom } : {}),
+      ...(hostPath === undefined && specFailures.length > 0 ? { error: specFailures.join('; ') } : {}),
+    })
+  }
+  const first = specifiers[0]
   return {
     argv1: entry,
-    ownPath,
-    hostPath,
     needsHostImport,
-    ...(resolvedFrom !== undefined ? { resolvedFrom } : {}),
-    ...(hostPath === undefined && problems.length > 0 ? { error: problems.join('; ') } : {}),
+    specifiers,
+    ...(first?.hostPath !== undefined ? { hostPath: first.hostPath } : {}),
+    ...(first?.resolvedFrom !== undefined ? { resolvedFrom: first.resolvedFrom } : {}),
+    ...(specifiers.every((s) => s.hostPath === undefined) && failures.length > 0
+      ? { error: failures.join('; ') }
+      : {}),
   }
 }
 
@@ -533,19 +571,19 @@ export function resolveHostSessionCopy(
 const resolution = resolveHostSessionCopy()
 
 /**
- * Resolve the copy of `@deepseek-ai/dsh-session` that sits under THIS package's
- * own `node_modules` (this repo checks that path in as a symlink to the
- * profile's install). It is a separate candidate from the host entry's copy:
- * the Session instance the plugin is handed may come from either install, and
- * only the copy that DEFINED the instance's class can pass
+ * Resolve the copies of the session-record modules that sit under THIS
+ * package's own `node_modules` (this repo checks that path in as a symlink to
+ * the profile's install). They are separate candidates from the host entry's
+ * copies: the Session instance the plugin is handed may come from either
+ * install, and only the copy that DEFINED the instance's class can pass
  * `appendPluginRecord`'s private-field brand check.
  *
  * Zero-dep and pure: existence checks only, no import. Walks up to the package
  * root (the first ancestor with a `package.json`) and then looks for the
- * conventional nested path there.
+ * conventional nested path there — one per MODULE_SPECIFIERS entry.
  * @param selfUrl - this module's URL; defaults to `import.meta.url`.
  */
-export function resolvePluginSessionCopy(selfUrl: string = import.meta.url): string | undefined {
+export function resolvePluginSessionCopy(selfUrl: string = import.meta.url): Array<{ specifier: string; path: string }> {
   try {
     let dir = dirname(fileURLToPath(selfUrl))
     let packageRoot: string | undefined
@@ -558,12 +596,17 @@ export function resolvePluginSessionCopy(selfUrl: string = import.meta.url): str
       if (parent === dir) break
       dir = parent
     }
-    if (packageRoot === undefined) return undefined
-    const candidate = join(packageRoot, 'node_modules', '@deepseek-ai', 'dsh-session', 'lib', 'index.js')
-    return existsSync(candidate) ? candidate : undefined
+    if (packageRoot === undefined) return []
+    const found: Array<{ specifier: string; path: string }> = []
+    for (const specifier of MODULE_SPECIFIERS) {
+      const short = specifier.replace('@deepseek-ai/', '')
+      const candidate = join(packageRoot, 'node_modules', '@deepseek-ai', short, 'lib', 'index.js')
+      if (existsSync(candidate)) found.push({ specifier, path: candidate })
+    }
+    return found
   } catch {
-    // A virtual/foreign URL: no third candidate, the other two still try.
-    return undefined
+    // A virtual/foreign URL: no plugin candidates, the host copies still try.
+    return []
   }
 }
 
@@ -683,25 +726,26 @@ function dynamicLoadError(): string | undefined {
   return errors.length > 0 ? errors.join('; ') : undefined
 }
 
-// Both dynamic candidates are loaded unconditionally (dedup is by realpath,
-// inside `loadDynamicCopy`); the static import stays first in the list.
-const pluginSessionCopyPath = resolvePluginSessionCopy()
-const hostCopy = loadDynamicCopy(resolution.hostPath, 'host copy')
-const pluginCopy = loadDynamicCopy(pluginSessionCopyPath, 'plugin copy')
+// Every dynamic candidate is loaded unconditionally (dedup is by realpath,
+// inside `loadDynamicCopy`); there is NO static import anymore — on the host
+// generation that lacks the export it would be a module-level SyntaxError.
+const pluginSessionCopies = resolvePluginSessionCopy()
+const hostCopies = resolution.specifiers
+  .map((s) => ({ specifier: s.specifier, loaded: loadDynamicCopy(s.hostPath, `host ${s.specifier}`) }))
+const pluginCopies = pluginSessionCopies.map((c) =>
+  ({ specifier: c.specifier, loaded: loadDynamicCopy(c.path, `plugin ${c.specifier}`) }))
 
 function buildProductionCandidates(): AppenderCandidate[] {
-  const raw: Array<Pick<AppenderCandidate, 'kind' | 'path' | 'get'>> = [
-    {
-      kind: 'static',
-      path: resolution.ownPath ?? 'static import',
-      get: () => appendPluginRecord as unknown as RecordAppender,
-    },
-  ]
-  if (hostCopy !== undefined) {
-    raw.push({ kind: 'host', path: hostCopy.real, get: () => hostCopy.copy.appender })
+  const raw: Array<Pick<AppenderCandidate, 'kind' | 'path' | 'get'>> = []
+  for (const { specifier, loaded } of hostCopies) {
+    if (loaded !== undefined) {
+      raw.push({ kind: 'host', path: `${specifier} ${loaded.real}`, get: () => loaded.copy.appender })
+    }
   }
-  if (pluginCopy !== undefined) {
-    raw.push({ kind: 'plugin', path: pluginCopy.real, get: () => pluginCopy.copy.appender })
+  for (const { specifier, loaded } of pluginCopies) {
+    if (loaded !== undefined) {
+      raw.push({ kind: 'plugin', path: `${specifier} ${loaded.real}`, get: () => loaded.copy.appender })
+    }
   }
   return raw.map((candidate, index) => ({ ...candidate, index }))
 }
@@ -762,15 +806,17 @@ function flushPublishDebug(): void {
   appendDebugRecord({
     at: new Date().toISOString(),
     event: 'host-session',
-    specifier: MODULE_SPECIFIER,
+    specifiers: resolution.specifiers.map((s) => ({
+      specifier: s.specifier,
+      hostPath: s.hostPath ?? null,
+      resolvedFrom: s.resolvedFrom ?? null,
+      error: s.error ?? null,
+    })),
     argv1: resolution.argv1 ?? null,
-    ownPath: resolution.ownPath ?? null,
-    hostPath: resolution.hostPath ?? null,
-    resolvedFrom: resolution.resolvedFrom ?? null,
     needsHostImport: resolution.needsHostImport,
-    hostAppendReady: hostCopy?.copy.appender !== undefined,
-    pluginPath: pluginSessionCopyPath ?? null,
-    pluginAppendReady: pluginCopy?.copy.appender !== undefined,
+    hostAppendReady: hostCopies.some(({ loaded }) => loaded?.copy.appender !== undefined),
+    pluginPaths: pluginCopies.map(({ specifier, loaded }) => `${specifier} ${loaded?.real ?? ''}`),
+    pluginAppendReady: pluginCopies.some(({ loaded }) => loaded?.copy.appender !== undefined),
     error: resolution.error ?? dynamicLoadError() ?? null,
   })
 }
@@ -790,23 +836,23 @@ export function setPublishDebugRoot(root: string | undefined): void {
 export function hostSessionStatus(): HostSessionResolution & {
   hostAppendReady: boolean
   pluginAppendReady: boolean
-  pluginPath?: string
+  pluginPaths: string[]
   loadError?: string
 } {
   const loadError = dynamicLoadError()
   return {
     ...resolution,
-    hostAppendReady: hostCopy?.copy.appender !== undefined,
-    pluginAppendReady: pluginCopy?.copy.appender !== undefined,
-    ...(pluginSessionCopyPath !== undefined ? { pluginPath: pluginSessionCopyPath } : {}),
+    hostAppendReady: hostCopies.some(({ loaded }) => loaded?.copy.appender !== undefined),
+    pluginAppendReady: pluginCopies.some(({ loaded }) => loaded?.copy.appender !== undefined),
+    pluginPaths: pluginCopies.map(({ specifier, loaded }) => `${specifier} ${loaded?.real ?? ''}`),
     ...(loadError !== undefined ? { loadError } : {}),
   }
 }
 
 /**
  * Production appender: try every candidate in order, first success wins. The
- * Session class comes from exactly one module copy, so the static import can
- * reject the host's Session while the host copy accepts it (or vice versa).
+ * Session class comes from exactly one module copy, so one specifier's copy
+ * can reject the host's Session while another accepts it (or vice versa).
  * Only when every candidate rejects do we throw the LAST error — the publish
  * contract (`failed`, round unaffected) is unchanged.
  */

@@ -67,6 +67,10 @@
 //       notes, the pending record renders the handoff note, selecting writes
 //       the volatile presetPlan field, zh/en locale keys complete, and the
 //       client source no longer contains the removed input row.
+//   (14) v0.39.2 fatal-guard: a ctx whose `root` read THROWS (Cordis "cannot
+//       get property ... without inject") can no longer take the host down —
+//       the settings write still lands through the entry scope and the
+//       volatile-update listener never leaks an unhandled rejection.
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -1183,6 +1187,61 @@ section('(13) custom presets: capture/parse/serialize, apply ops via the vendor 
   assert.equal(missingRecord.status, 'degraded', 'missing custom entry → degraded record')
   assert.match(missingRecord.reason ?? '', /自定义方案不存在/, 'degradation explains the missing entry')
   console.log('✓ v17 (13) custom presets: capture/parse/apply/handler flows pinned; ops stay within the six fields; built-ins untouched')
+}
+
+// (14) v0.39.2 FATAL-GUARD ------------------------------------------------------------
+// Field crash (2026-12-15 20:22, host exit "fatal load failure"): switching the
+// preset plan in the settings card called handlePresetSelection, whose
+// settingsMutate() built its scope list by dereferencing `ctx.root` OUTSIDE the
+// try/catch. Cordis 0.3 throws `cannot get property "root" without inject` on
+// any read of an uninjected context property, so the throw escaped the
+// fire-and-forget async listener and took the whole host down.
+// Pinned here: (a) a ctx whose `root` read THROWS still completes the preset
+// write through the entry scope, (b) nothing throws out of the listener, and
+// (c) an unhandled rejection cannot come from the handler.
+section('(14) fatal-guard: a throwing ctx.root read never escapes the preset handler')
+{
+  const flush14 = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)) }
+  const planRef14 = { value: '', get() { return this.value } }
+  const mutates14 = []
+  const listeners14 = {}
+  const warns14 = []
+  const settings14 = { mutate: async (ns, ops) => { mutates14.push({ ns, ops }); return true } }
+  const root14 = await mkdtemp(join(tmpdir(), 'cyb-v17-fatal-'))
+  // A Cordis-like guarded context: EVERY uninjected property read throws.
+  const guard = (name) => { throw new Error(`cannot get property "${name}" without inject`) }
+  const ctx14 = {
+    tools: { register: () => () => {} },
+    systemPrompt: { section() {}, getSectionOrder: () => 0 },
+    goals: { get: () => null },
+    workingDirectory: { get: () => root14 },
+    agentPresets: { serviceFor: () => undefined },
+    sessionProjections: { register: () => () => {} },
+    get: (name) => (name === 'settings' ? settings14 : undefined),
+    logger: { warn: (m) => warns14.push(m) },
+    on: (event, fn) => { (listeners14[event] ??= []).push(fn); return () => {} },
+    get root() { return guard('root') },
+  }
+  const unhandled = []
+  const onUnhandled = (reason) => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    apply(ctx14, { presetPlan: planRef14 })
+    planRef14.value = 'qwen'
+    // The listener itself must not throw synchronously (that is what killed the host).
+    assert.doesNotThrow(() => {
+      for (const fn of listeners14['loader/volatile-update'] ?? []) fn()
+    }, 'the volatile-update listener never throws, even when ctx.root reading throws')
+    await flush14()
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+  assert.equal(unhandled.length, 0, 'no unhandled rejection escaped the preset handler')
+  assert.equal(mutates14.length, 1, 'the entry-scoped settings service still served the write')
+  const record14 = parseRecommendationRecord(mutates14[0].ops.find((op) => op.path[0] === 'presetRecommendation').value)
+  assert.equal(record14.status, 'ok', 'the preset applied normally with the root scope unreachable')
+  assert.ok(mutates14[0].ops.some((op) => op.path[0] === 'verifyAgentModel' && op.value === 'qwen/qwen3.8-max'), 'model ops landed via the entry scope')
+  console.log('✓ v17 (14) fatal-guard: throwing ctx.root read is contained — preset applies via the entry scope, zero unhandled rejections')
 }
 
 console.log('\nALL v17 CHECKS PASSED')

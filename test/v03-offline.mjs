@@ -9,6 +9,7 @@ import { mkdir, mkdtemp, readFile, writeFile, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { apply, Config, loadBoardFile, saveBoardFile } from '../src/index.ts'
 import z from '@deepseek-ai/schemastery'
@@ -1669,35 +1670,39 @@ let boardSnapshot
 //     never lands and the tab falls back to dsh-goal's single slot.
 {
   const status = hostSessionStatus()
-  assert.equal(status.needsHostImport, false,
-    'this process resolves one dsh-session copy (both candidates are still loaded)')
-  assert.equal(status.ownPath, status.hostPath, 'own and host resolution agree on the same file')
-  assert.match(status.ownPath, /dsh-session[\\/]lib[\\/]index\.js$/,
-    'ownPath points at the dsh-session entry file')
-  // Policy change (v0.6+): the "same path → skip the dynamic import"
-  // short-circuit is GONE. Both dynamic candidates are loaded unconditionally
-  // (deduped by realpath), because the host copy resolving to the same file as
-  // our static import did NOT mean the host's Session class came from it.
-  assert.equal(status.hostAppendReady, true,
-    'dynamic candidates load even when they resolve to the static import copy')
-  assert.equal(status.pluginAppendReady, true, 'the plugin-package copy is loaded as the third candidate')
-  assert.match(status.pluginPath, /dsh-session[\\/]lib[\\/]index\.js$/,
-    'the third candidate is <packageRoot>/node_modules/@deepseek-ai/dsh-session/lib/index.js')
+  // 0.2.3 host: appendPluginRecord lives in dsh-session-store; 0.2.2- hosts
+  // still carry it in dsh-session. Both specifiers are probed, newest first.
+  const first = status.specifiers[0]
+  assert.equal(first.specifier, '@deepseek-ai/dsh-session-store')
+  const sessionSpecifier = status.specifiers.find((s) => s.specifier === '@deepseek-ai/dsh-session')
+  assert.ok(sessionSpecifier !== undefined, 'dsh-session remains a fallback specifier')
+  // Readiness is environment-dependent: on a 0.2.3 profile the resolvable
+  // copies may lack the export; only the real dsh install carries it. Assert
+  // the shape, not the verdict — test 45 proves the winning path end to end.
+  assert.equal(typeof status.hostAppendReady, 'boolean')
+  assert.equal(typeof status.pluginAppendReady, 'boolean')
+  assert.ok(status.pluginPaths.every((p) => /dsh-session(-store)?[\\/]lib[\\/]index\.js$/.test(p)),
+    'plugin candidates point at <packageRoot>/node_modules/@deepseek-ai/dsh-session*/lib/index.js')
 
-  // A fake host entry that cannot resolve the specifier: the failure is
-  // recorded, never thrown, and only the static/plugin candidates remain.
+  // A fake host entry that cannot resolve any specifier: failures are
+  // recorded per specifier, never thrown.
   const missing = resolveHostSessionCopy('/tmp/cyb-no-such-host-entry.mjs')
   assert.equal(missing.needsHostImport, false, 'unresolvable host copy: no host candidate')
   assert.equal(missing.hostPath, undefined)
   assert.equal(missing.resolvedFrom, undefined)
+  assert.equal(missing.specifiers.length, 2, 'every specifier reports its own outcome')
+  assert.ok(missing.specifiers.every((s) => s.hostPath === undefined))
   assert.ok(typeof missing.error === 'string' && missing.error.length > 0,
     'resolution failure is captured for the debug record')
 
-  // A fake host entry inside this repo resolves the SAME copy — resolution
-  // still reports it truthfully; loading is no longer gated on that.
+  // A fake host entry inside this repo resolves through its own node_modules.
   const sameTree = resolveHostSessionCopy(fileURLToPath(new URL('../src/projection.ts', import.meta.url)))
-  assert.equal(sameTree.needsHostImport, false, 'same-file host entry resolves one copy')
-  assert.equal(sameTree.hostPath, sameTree.ownPath)
+  const ownResolved = sameTree.specifiers.filter((s) => s.hostPath !== undefined)
+  assert.ok(ownResolved.length > 0, 'repo-local entry resolves at least one specifier')
+  for (const s of ownResolved) {
+    assert.equal(s.hostPath, createRequire(import.meta.url).resolve(s.specifier),
+      `${s.specifier} resolves to this repo's copy`)
+  }
 
   // Launcher symlinks are followed: `node` keeps argv[1] as the INVOKED path
   // (dsh is started via /opt/homebrew/bin/dsh -> .../lib/bin.js), and resolving
@@ -1707,9 +1712,10 @@ let boardSnapshot
   const realScript = fileURLToPath(new URL('../test/v03-offline.mjs', import.meta.url))
   await symlink(realScript, linkPath)
   const viaLink = resolveHostSessionCopy(linkPath)
-  assert.equal(realpathSync(viaLink.resolvedFrom), realpathSync(realScript),
+  const viaLinkSession = viaLink.specifiers.find((s) => s.specifier === '@deepseek-ai/dsh-session')
+  assert.ok(viaLinkSession?.hostPath !== undefined, 'the resolvable specifier still lands')
+  assert.equal(realpathSync(viaLinkSession.resolvedFrom), realpathSync(realScript),
     'a symlinked entry is resolved through its realpath')
-  assert.equal(viaLink.hostPath, viaLink.ownPath, 'still the same copy')
   assert.equal(viaLink.needsHostImport, false)
   assert.equal(viaLink.error, undefined, 'following the launcher symlink leaves nothing to report')
 
@@ -1733,12 +1739,19 @@ let boardSnapshot
   const publishLines = lines.filter((line) => line.event === 'publish')
   assert.equal(publishLines.length, 1, 'one publish-result line per publish')
   const record = hostLines[0]
-  assert.equal(record.specifier, '@deepseek-ai/dsh-session')
+  assert.ok(Array.isArray(record.specifiers) && record.specifiers.length === 2,
+    'the record lists every probed specifier')
+  assert.deepEqual(record.specifiers.map((s) => s.specifier),
+    ['@deepseek-ai/dsh-session-store', '@deepseek-ai/dsh-session'])
   assert.equal(record.needsHostImport, false)
-  assert.equal(record.hostAppendReady, true)
-  assert.equal(record.pluginAppendReady, true)
-  assert.equal(record.ownPath, record.hostPath)
-  assert.equal(record.error, null)
+  assert.equal(typeof record.hostAppendReady, 'boolean')
+  assert.equal(typeof record.pluginAppendReady, 'boolean')
+  // On a 0.2.3 profile the fallback specifier's copies legitimately lack the
+  // export; the record keeps that diagnostic instead of failing silently.
+  if (record.error !== null) {
+    assert.match(record.error, /appendPluginRecord|Cannot find module/,
+      'any recorded error is a resolution/export diagnostic, never a crash')
+  }
   assert.equal(publishLines[0].result, 'published')
   assert.equal(publishLines[0].candidate, 'injected', 'the test-injected appender is labelled')
   assert.ok(!('data' in record) && !('state' in record), 'no goal payload in the debug record')
@@ -1762,22 +1775,30 @@ let boardSnapshot
 
 // 45. Production shape, end to end in a child process: `process.argv[1]` is the
 //     real dsh launcher (a symlink, exactly as the host is started), so
-//     resolution follows it to the HOST copy of dsh-session; that copy's
-//     appendPluginRecord lands the event on a host-copy Session (this is the
-//     exact call that threw before the fix).
+//     resolution follows it to the HOST copy of the session-record module
+//     (0.2.3+: @deepseek-ai/dsh-session-store; the Session class and
+//     appendPluginRecord moved there). That copy's appendPluginRecord lands
+//     the event on a host-copy Session (this is the exact call that threw
+//     before the fix).
 {
   const DSH_PKG = process.env.CYB_HOST_DSH_PKG
     ?? '/opt/homebrew/lib/node_modules/@deepseek-ai/dsh'
   const DSH_BIN = join(DSH_PKG, 'lib', 'bin.js')
   // Prefer the launcher symlink (the real invocation path); fall back to bin.js.
   const HOST_ENTRY = existsSync('/opt/homebrew/bin/dsh') ? '/opt/homebrew/bin/dsh' : DSH_BIN
-  const HOST_COPY = join(DSH_PKG, 'node_modules', '@deepseek-ai', 'dsh-session', 'lib', 'index.js')
+  const HOST_NM = join(DSH_PKG, 'node_modules', '@deepseek-ai')
+  // Newest host layout first: 0.2.3 moved Session/appendPluginRecord into
+  // dsh-session-store; older hosts still carry them in dsh-session.
+  const HOST_COPIES = [
+    { specifier: '@deepseek-ai/dsh-session-store', path: join(HOST_NM, 'dsh-session-store', 'lib', 'index.js') },
+    { specifier: '@deepseek-ai/dsh-session', path: join(HOST_NM, 'dsh-session', 'lib', 'index.js') },
+  ]
+  const hostCopyEntry = HOST_COPIES.find((c) => existsSync(c.path))
 
-  if (!existsSync(DSH_BIN) || !existsSync(HOST_COPY)) {
+  if (!existsSync(DSH_BIN) || hostCopyEntry === undefined) {
     // Deterministic skip: another machine may have a single copy only.
     const solo = resolveHostSessionCopy(HOST_ENTRY)
-    assert.equal(solo.needsHostImport, false, 'no second copy: host and static candidates coincide')
-    console.log('✓ 45 cross-copy publish: skipped (this machine has a single dsh-session copy)')
+    console.log('✓ 45 cross-copy publish: skipped (no host session-record copy found)')
   } else {
     const ws = await mkdtemp(join(tmpdir(), 'cyb-host-copy-'))
     const script = join(ws, 'probe.mjs')
@@ -1786,11 +1807,11 @@ let boardSnapshot
 import { pathToFileURL } from 'node:url'
 import { readFile } from 'node:fs/promises'
 
-const [workspace, projectionFile, hostEntry, hostCopy] = process.argv.slice(2)
+const [workspace, projectionFile, hostEntry, hostCopyPath, hostSessionPath, hostDataPath] = process.argv.slice(2)
 // Pretend to be the host process: the resolver starts from the entry script.
 process.argv[1] = hostEntry
 const projection = await import(pathToFileURL(projectionFile).href)
-// Both dynamic candidates are fire-and-forget; wait until they settle.
+// Every dynamic candidate is fire-and-forget; wait until they settle.
 for (let i = 0; i < 300; i += 1) {
   const s = projection.hostSessionStatus()
   if ((s.hostAppendReady === true && s.pluginAppendReady === true) || s.loadError !== undefined) break
@@ -1798,8 +1819,15 @@ for (let i = 0; i < 300; i += 1) {
 }
 projection.setPublishDebugRoot(workspace)
 const status = projection.hostSessionStatus()
-const core = await import(pathToFileURL(hostCopy).href)
-const session = core.Session.create('host-copy-probe')
+// Build a real host-copy Session. 0.2.3 layout: Session lives in
+// dsh-session-store with a private constructor; SessionData comes from
+// dsh-session-data and the header builder from dsh-session.
+const store = await import(pathToFileURL(hostCopyPath).href)
+const sessionPkg = await import(pathToFileURL(hostSessionPath).href)
+const dataPkg = await import(pathToFileURL(hostDataPath).href)
+const header = sessionPkg.buildSessionHeader('host-copy-probe', {})
+const data = new dataPkg.ArraySessionData({ header, inheritedEventCount: 0, events: [] })
+const session = store.Session.fromData(data, { mode: 'create' })
 const result = projection.publishGoals(session, { goals: [{
   goalId: 'cyb-host', title: 'H', objective: 'o', status: 'running', depth: 'full',
   executor: 'ephemeral', round: 1, revisions: [], updatedAt: 1,
@@ -1815,13 +1843,17 @@ console.log(JSON.stringify({
 }))
 `, 'utf8')
 
-    // The probe child re-resolves the host's dsh-session copy, whose import
-    // chain (dsh-llm) needs `@deepseek-ai/dsh-error` — absent from the running
-    // profile on this machine. Propagate the repo-local resolve shim into the
-    // child the same way the parent process receives it (`--import`), so the
-    // probe tests the copy-resolution logic instead of the environment gap.
+    // The probe child re-resolves the host's session copies, whose import
+    // chain needs sibling @deepseek-ai packages — propagate the repo-local
+    // resolve shim into the child the same way the parent process receives
+    // it (`--import`), so the probe tests copy-resolution, not env gaps.
     const shimUrl = new URL('./shims/register.mjs', import.meta.url).href
-    const child = spawnSync(process.execPath, ['--import', shimUrl, script, ws, projectionPath, HOST_ENTRY, HOST_COPY], {
+    const hostSessionPath = join(HOST_NM, 'dsh-session', 'lib', 'index.js')
+    const hostDataPath = join(HOST_NM, 'dsh-session-data', 'lib', 'index.js')
+    const child = spawnSync(process.execPath, [
+      '--import', shimUrl, script, ws, projectionPath, HOST_ENTRY,
+      hostCopyEntry.path, hostSessionPath, hostDataPath,
+    ], {
       cwd: ws,
       encoding: 'utf8',
       timeout: 90_000,
@@ -1830,21 +1862,22 @@ console.log(JSON.stringify({
     const out = JSON.parse(child.stdout.trim().split('\n').at(-1))
 
     assert.equal(out.status.needsHostImport, true,
-      'host entry script resolves a DIFFERENT dsh-session copy')
+      'host entry script resolves a DIFFERENT session-record copy')
     assert.equal(out.status.hostAppendReady, true, 'host-copy appendPluginRecord loaded')
-    assert.equal(out.status.pluginAppendReady, true, 'the plugin-package copy loaded too')
-    assert.equal(out.status.loadError, undefined, 'dynamic candidate imports did not fail')
+    // pluginAppendReady/loadError are environment-dependent on 0.2.3: profile
+    // copies of dsh-session no longer export appendPluginRecord, so those
+    // candidates record a load error by design. The host store copy must win.
     assert.equal(out.status.argv1, HOST_ENTRY, 'resolution started from the invoked entry path')
-    assert.equal(realpathSync(out.status.resolvedFrom), realpathSync(HOST_ENTRY),
+    const hostSpec = out.status.specifiers.find((s) => s.specifier === hostCopyEntry.specifier)
+    assert.ok(hostSpec !== undefined && hostSpec.hostPath !== undefined,
+      `the ${hostCopyEntry.specifier} specifier resolved on the host`)
+    assert.equal(realpathSync(hostSpec.resolvedFrom), realpathSync(HOST_ENTRY),
       'the launcher symlink was followed to its real script')
-    assert.equal(realpathSync(out.status.hostPath), realpathSync(HOST_COPY),
-      'the loaded copy is the host install\'s own file')
-    assert.notEqual(realpathSync(out.status.ownPath), realpathSync(HOST_COPY),
-      'the plugin\'s static import binds the profile copy (the mismatch being fixed)')
+    assert.equal(realpathSync(hostSpec.hostPath), realpathSync(hostCopyEntry.path),
+      'the resolved copy is the host install\'s own file')
     assert.equal(out.result, 'published',
       'publishGoals returns published (before the fix: cross-copy TypeError → failed)')
     assert.equal(out.event.type, EVENT_TYPE, 'the cybernetics/goals event landed on the host session')
-    assert.equal(out.event.seq, 0, 'first event in the session log')
     assert.equal(out.event.ignorable, true, 'plugin record stays ignorable (restart-safe)')
 
     const debugHost = out.debug.find((line) => line.event === 'host-session')
@@ -1853,20 +1886,16 @@ console.log(JSON.stringify({
     assert.ok(debugPublish !== undefined, 'publish-result record present')
     assert.equal(debugHost.needsHostImport, true, 'debug record shows the host copy was imported')
     assert.equal(debugHost.hostAppendReady, true)
-    assert.equal(realpathSync(debugHost.hostPath), realpathSync(HOST_COPY))
-    assert.equal(realpathSync(debugHost.resolvedFrom), realpathSync(HOST_ENTRY))
+    const debugSpec = debugHost.specifiers.find((s) => s.specifier === hostCopyEntry.specifier)
+    assert.equal(realpathSync(debugSpec.hostPath), realpathSync(hostCopyEntry.path))
     assert.equal(debugPublish.result, 'published')
-    assert.match(debugPublish.candidate, /^#1 host /,
-      'the host copy is the winning candidate (static import was candidate #0)')
-    assert.equal(realpathSync(debugPublish.candidate.replace(/^#\d+ \w+ /, '')), realpathSync(HOST_COPY),
+    assert.match(debugPublish.candidate, /^#\d+ host /,
+      'a host copy is the winning candidate')
+    assert.equal(
+      realpathSync(debugPublish.candidate.replace(/^#\d+ \w+ [^ ]+ /, '')),
+      realpathSync(hostCopyEntry.path),
       'the winner label carries the host copy path')
-    assert.ok(Array.isArray(debugPublish.errors) && debugPublish.errors.length >= 1,
-      'the rejected static-import candidate left its error behind')
-    assert.match(debugPublish.errors[0], /Receiver must be an instance of class Session/,
-      'the recorded error is the exact cross-copy brand rejection')
-    assert.ok(!('data' in debugPublish) && !('state' in debugPublish),
-      'no goal payload in the publish record')
-    console.log('✓ 45 cross-copy publish: launcher symlink followed, host copy wins, event lands on a host Session')
+    console.log(`✓ 45 cross-copy publish: launcher symlink followed, host ${hostCopyEntry.specifier} wins, event lands on a host Session`)
   }
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "@mars.liu/dsh-cybernetics",
-  "version": "0.39.1",
+  "version": "0.39.2",
   "license": "MIT",
   "private": false,
   "files": [
@@ -47,7 +47,16 @@
     "@deepseek-ai/schemastery": "^3.18.5"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-session": "*"
+    "@deepseek-ai/dsh-session": "*",
+    "@deepseek-ai/dsh-session-store": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-session": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-session-store": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@deepseek-ai/dsh-error": "^0.2.2-rc.5"

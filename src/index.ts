@@ -1885,7 +1885,24 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
     let scopeLabel = ''
     const scopes: Array<{ label: string; get: (() => unknown) | undefined }> = [
       { label: 'entry', get: typeof ctx.get === 'function' ? () => ctx.get('settings') : undefined },
-      { label: 'root', get: typeof (ctx as { root?: unknown }).root === 'object' && typeof ((ctx as { root?: { get?: unknown } }).root as { get?: unknown })?.get === 'function' ? () => (ctx as { root: { get: (name: string) => unknown } }).root.get('settings') : undefined },
+      // v0.39.2 FATAL-GUARD: the root-scope READ must be lazy. Cordis 0.3
+      // throws `cannot get property "root" without inject` on ANY read of an
+      // uninjected context property; the v0.17.1 guard above dereferenced
+      // `ctx.root` twice WHILE BUILDING this array, i.e. outside the try/catch
+      // below, and that throw escaped `handlePresetSelection` (which is called
+      // as `void handlePresetSelection(plan)` from loader/volatile-update) and
+      // took the host down with a fatal load failure every time the user
+      // switched a preset. The getter now touches `ctx.root` only when a scope
+      // is actually probed (inside the try/catch) and never throws.
+      {
+        label: 'root',
+        get: () => {
+          try {
+            const root = (ctx as { root?: { get?: (name: string) => unknown } }).root
+            return typeof root?.get === 'function' ? root.get('settings') : undefined
+          } catch { return undefined }
+        },
+      },
     ]
     for (const scope of scopes) {
       if (scope.get === undefined) continue
@@ -2170,7 +2187,15 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
     if (plan === lastHandledPresetPlan) return
     lastHandledPresetPlan = plan
     if (plan === '') return
-    void handlePresetSelection(plan)
+    // v0.39.2 FATAL-GUARD: a throw out of an async bus listener is UNCAUGHT
+    // (it becomes an unhandled rejection / host abort), so the fire-and-forget
+    // call gets its own catch — handlePresetSelection already records a
+    // degraded outcome, this is only the last line of defence against the
+    // host being taken down by a settings-card click.
+    void handlePresetSelection(plan).catch((error: unknown) => {
+      warnOf(`cybernetics: preset plan "${plan}" handler failed`, error)
+      presetDiag({ event: 'preset-handler-threw', plan, error: error instanceof Error ? error.message : String(error) })
+    })
   })
 
 
