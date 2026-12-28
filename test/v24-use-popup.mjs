@@ -26,7 +26,7 @@
 //     via popupFor(actx).open() with a synthetic enter segment.
 //
 // Covers:
-//   (a) usePopupRows: 11 built-in ids in registry order with zh labels;
+//   (a) usePopupRows: 5 built-in ids in registry order with zh labels;
 //       custom presets parsed from the ConfigForm snapshot appended with
 //       the `custom:` selector prefix; active/badge marking from the
 //       current presetPlan; garbage snapshot degrades to built-ins only;
@@ -120,10 +120,10 @@ if (id === 'react/jsx-runtime') return jsxRuntime
 const t = locale.bind('cybernetics')
 const rowsBuiltinsOnly = mod.usePopupRows(t, undefined)
 const EXPECTED_BUILTINS = [
-  'auto', 'openai', 'claude', 'gemini', 'deepseek', 'kimi', 'qwen',
-  'minimax', 'glm', 'builtin-glm-light', 'builtin-deepseek-fast',
+  'auto', 'builtin-zhipu-lite', 'builtin-deepseek-lite', 'builtin-minimax-lite',
+  'builtin-kimi-lite',
 ]
-assert.deepEqual(rowsBuiltinsOnly.map((r) => r.id), EXPECTED_BUILTINS, '11 built-in ids in registry order, garbage snapshot → built-ins only')
+assert.deepEqual(rowsBuiltinsOnly.map((r) => r.id), EXPECTED_BUILTINS, '5 built-in ids in registry order, garbage snapshot → built-ins only')
 assert.equal(rowsBuiltinsOnly[0].label, dicts.zh['settings.preset.optAuto'], 'labels come from the zh dict')
 assert.ok(rowsBuiltinsOnly.every((r) => r.group.name === 'builtin'), 'built-ins share one group')
 
@@ -138,14 +138,14 @@ const snap = {
   },
 }
 const rows = mod.usePopupRows(t, snap)
-assert.equal(rows.length, 13, 'two custom presets appended')
-assert.deepEqual(rows.slice(11).map((r) => r.id), ['custom:u123', 'custom:u456'], 'custom ids carry the selector prefix')
-assert.equal(rows[11].label, '我的组合', 'custom label = saved name')
-assert.ok(rows[11].active && rows[11].badge === dicts.zh['popup.badge.current'], 'current presetPlan (custom:u123) marked active')
-assert.ok(!rows[0].active && !rows[12].active, 'non-current rows unmarked')
+assert.equal(rows.length, 7, 'two custom presets appended')
+assert.deepEqual(rows.slice(5).map((r) => r.id), ['custom:u123', 'custom:u456'], 'custom ids carry the selector prefix')
+assert.equal(rows[5].label, '我的组合', 'custom label = saved name')
+assert.ok(rows[5].active && rows[5].badge === dicts.zh['popup.badge.current'], 'current presetPlan (custom:u123) marked active')
+assert.ok(!rows[0].active && !rows[6].active, 'non-current rows unmarked')
 // malformed customPresets JSON → built-ins only, no throw
-assert.equal(mod.usePopupRows(t, { status: 'ready', value: { customPresets: 'not-json' } }).length, 11, 'malformed customPresets degrades')
-console.log('✓ (a) usePopupRows: 11 built-ins + custom:<id> rows, active marking, degrade paths')
+assert.equal(mod.usePopupRows(t, { status: 'ready', value: { customPresets: 'not-json' } }).length, 5, 'malformed customPresets degrades')
+console.log('✓ (a) usePopupRows: 5 built-ins + custom:<id> rows, active marking, degrade paths')
 
 // --- fake host ctx with a commandUi capture ---------------------------------
 const LISTING_RECEIPT = {
@@ -232,8 +232,8 @@ function fakeCtx({ withCommandUi = true, withTransport = true, sessions, withEve
   assert.equal(typeof deco.available(session), 'boolean', 'available is a session filter')
 
   // onSelect success → runs /cybernetics use <id> via the transport
-  await deco.ui.onSelect(rowsLive[5], session)
-  assert.deepEqual(commands, [{ sessionId: 's1', line: '/cybernetics use kimi' }], 'onSelect submits /cybernetics use <id>')
+  await deco.ui.onSelect(rowsLive[4], session)
+  assert.deepEqual(commands, [{ sessionId: 's1', line: '/cybernetics use builtin-kimi-lite' }], 'onSelect submits /cybernetics use <id>')
   console.log('✓ (b)(c)(d) decoration registered; options live; onSelect runs /cybernetics use <id>')
 }
 

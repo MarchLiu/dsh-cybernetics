@@ -128,24 +128,24 @@ section1: {
 //     picks (models + efforts); receipt states session-only semantics ---------
 {
   const host = await mkUseHost()
-  const reply = host.run('use qwen')
+  const reply = host.run('use builtin-deepseek-lite')
   assert.equal(reply.kind, 'success')
   await flush()
   assert.equal(host.mutates.length, 0, 'ZERO settings mutates on the use path')
   const override = getSessionRolesOverride(host.key)
   assert.ok(override, 'session override stored')
-  assert.equal(override.preset, 'qwen')
-  assert.ok(override.label && override.label !== 'qwen', 'receipt label resolved from the registry')
+  assert.equal(override.preset, 'builtin-deepseek-lite')
+  assert.ok(override.label && override.label !== 'builtin-deepseek-lite', 'receipt label resolved from the registry')
   for (const roleKey of ['task', 'verify', 'triage']) {
     const spec = override.roles[roleKey]
     assert.ok(spec && spec.provider && spec.model, `${roleKey} pick has provider+model`)
   }
   assert.ok(typeof override.roles.task.reasoningEffort !== 'undefined' || true, 'picks resolved')
-  console.log('✓ (3a) use qwen: zero mutates, session override with picks, session-only receipt')
-  // Effort pin: GLM's default variant carries explicit reasoning efforts —
+  console.log('✓ (3a) use builtin-deepseek-lite: zero mutates, session override with picks, session-only receipt')
+  // Effort pin: 智谱 Lite's default variant carries explicit reasoning efforts —
   // the session override must carry them verbatim.
   const host3 = await mkUseHost()
-  const reply3 = host3.run('use glm')
+  const reply3 = host3.run('use builtin-zhipu-lite')
   assert.equal(reply3.kind, 'success')
   await flush()
   assert.equal(host3.mutates.length, 0)
@@ -153,17 +153,17 @@ section1: {
   assert.equal(override3?.roles.task?.reasoningEffort, 'high', 'task pick carries the effort')
   assert.ok(override3?.roles.verify?.reasoningEffort, 'verify pick carries the effort')
   assert.match(reply3.text, /task=/, 'receipt renders the picks inline')
-  console.log('✓ (3b) use glm: session override carries the variant reasoning efforts')
+  console.log('✓ (3b) use builtin-zhipu-lite: session override carries the variant reasoning efforts')
   assert.match(reply.text, /仅本会话生效（会话结束失效）/, 'receipt states session-only semantics')
   assert.match(reply.text, /不修改全局配置/, 'receipt states no global writes')
   assert.match(reply.text, /use off/, 'receipt names the clear command')
-  // Case-preserved plan id: `USE glm` still resolves the registry id.
+  // Case-preserved plan id: `USE builtin-zhipu-lite` still resolves the registry id.
   const host2 = await mkUseHost()
-  assert.equal(host2.run('USE glm').kind, 'success')
+  assert.equal(host2.run('USE builtin-zhipu-lite').kind, 'success')
   await flush()
   assert.equal(host2.mutates.length, 0, 'case-insensitive subcommand still zero writes')
-  assert.equal(getSessionRolesOverride(host2.key)?.preset, 'glm')
-  console.log('✓ (3) use qwen / USE glm: zero mutates, session override with picks+efforts, session-only receipt')
+  assert.equal(getSessionRolesOverride(host2.key)?.preset, 'builtin-zhipu-lite')
+  console.log('✓ (3) use builtin-deepseek-lite / USE builtin-zhipu-lite: zero mutates, session override with picks+efforts, session-only receipt')
 }
 
 // (4) custom preset id applies the user-saved combination, session-only --------
@@ -216,18 +216,18 @@ section1: {
 {
   const presetPlan = ref('')
   const host = await mkUseHost({ presetPlan })
-  host.run('use qwen')
+  host.run('use builtin-deepseek-lite')
   await flush()
   const first = getSessionRolesOverride(host.key)
-  assert.equal(first?.preset, 'qwen')
+  assert.equal(first?.preset, 'builtin-deepseek-lite')
   assert.equal(host.presetPlan.value, '', 'use never touches the presetPlan selector (no global writes)')
   await host.echoVolatileUpdate()
   assert.equal(host.mutates.length, 0, 'volatile update after use stays a no-op')
   // A DIFFERENT plan switches the override (last write wins).
-  host.run('use deepseek')
+  host.run('use builtin-kimi-lite')
   await flush()
   const second = getSessionRolesOverride(host.key)
-  assert.equal(second?.preset, 'deepseek', 'repeated use switches the override')
+  assert.equal(second?.preset, 'builtin-kimi-lite', 'repeated use switches the override')
   // Clear → back to global.
   const off = host.run('use off')
   assert.equal(off.kind, 'success')

@@ -4,6 +4,33 @@
 > 当下的功能与使用方式以 [README.md](../README.md) 为准；协议细节见 [protocol.md](protocol.md)。
 > 约定：`src/` 改动需宿主重载生效；`lib/client.js` 改动需重启宿主（客户端模块图在宿主启动时构建）并刷新浏览器；`workflows/round.js` 改动热生效。
 
+## v0.40.0（2026-12-29）：内置厂商方案目录替换为四家 Lite 方案
+
+**变更**：内置预置方案注册表由「八家重量级厂商方案 + 两个 builtin 副本」（openai / claude / gemini / deepseek / kimi / qwen / minimax / glm / builtin-glm-light / builtin-deepseek-fast）整体替换为 **四个 Lite 方案**，命名统一为「厂商 Lite」：
+
+| id | 名称 | task | verify | triage |
+|---|---|---|---|---|
+| `builtin-zhipu-lite` | 智谱 Lite | `zai-coding-cn/glm-5.3-flash` (high) | `zai-coding-cn/glm-5.3` (high) | `zai-coding-cn/glm-5.3-flash` (off) |
+| `builtin-deepseek-lite` | DeepSeek Lite | `deepseek-official/deepseek-flash` (high) | `deepseek-official/deepseek-flash` (high) | `deepseek-official/deepseek-flash` (low) |
+| `builtin-minimax-lite` | MiniMax Lite | `minimax-cn/MiniMax-M3.1-Flash` (high) | `minimax-cn/DeepSeek-Flash` (high) | `minimax-cn/MiniMax-M3.1-Flash` (low) |
+| `builtin-kimi-lite` | Kimi Lite | `kimi/k3.2-flash` (high) | `kimi/k3.2-flash` (high) | `kimi/k3.2-flash` (low) |
+
+`auto`（根据现有配置自动推荐）保留，`PRESET_IDS` 因此为 5 项。设计原则：**flash 档承担执行与分拣，verify 位保留审计级模型**；不含 GLM 5.4 旗舰档（偏慢），不含任何院内/第三方 provider。
+
+**为什么必须同时修正 effort**：旧内置方案存在两处在 direct 执行器下会**终态失败**（`UNSUPPORTED_REASONING_EFFORT` → `invalid-effort` → 整轮 failed，不回退 session 模型）的组合，本次一并清除：
+- 旧 deepseek 方案的 verify 写 `thinking` 档，而 DeepSeek 适配器只支持 `off`/`low`/`high`/`max`；
+- 旧 GLM 轻量方案的 triage 写 `glm-5.3-highspeed` + `minimal`，而该模型 `reasoning:false`，只支持 `off`。
+
+另外记录一条实测事实：`glm-5.3` / `glm-5.3-flash` 的 `minimal`/`low`/`medium`/`high` 在链路上**全部映射为 `high`**，真正的非思考档只有 `off`——所以智谱 Lite 的 triage 刻意用 `off` 而非 `minimal`。
+
+**兼容性**：已删除的内置 id 不会被静默替换——`presetById()` 对未知 id 返回 `undefined`，选择处理器只写一条 warn 并**保留已生效的扁平字段**（不覆盖、不清空）。老的 `presetPlan` 指向已删 id 时同样只降级为告警记录。已有会话若已 pin 过旧方案（v0.38 会话快照），需 `/cybernetics use off` 或新会话才会采用新目录。
+
+**改动面**：`src/modelPresets.ts`（`PRESET_IDS` / `VENDOR_PRESETS`）、`lib/client.js`（`PRESET_CHOICES` 与中英文案、提示文案由「八家厂商方案」改为「四家厂商 Lite 方案」）、`test/v17-model-presets.mjs` 等 5 个测试文件的硬编码 id/数量/顺序断言。README 中英文版的方案清单、条目数与版本徽章同步更新。
+
+**测试**：逐文件全量运行 `npm test`，结果与改动前基线**逐条一致**（唯一失败的 `test/v29-use-popup-cancel.mjs` 在基线上同样失败，属既有的宿主 mock 环境问题，与本次改动无关）。`npm run typecheck` 的错误数与基线一致（工作区既有的 typings 缺失噪音）。
+
+**生效手段**：`src/` 与 `lib/client.js` 均改动——需**重启宿主**（客户端模块图在宿主启动时构建）并刷新浏览器。
+
 ## v0.39.2（2026-12-15）：致命修复——切换预置方案会拖垮宿主进程（未捕获异常）
 
 **崩溃（用户报告 + 插件自诊断日志双证）**：在设置卡片切换预置方案后 `dsh web` 以 `fatal load failure` 退出。`/tmp/dsh-cyb-preset-diag.jsonl` 记录到：每次 boot 的 `settings` 探测都是 `entry: ok / root: threw "cannot get property \"root\" without inject"`，崩溃前一刻恰好是 `volatile-update`（`willHandle: true`），重启后再无 fatal。

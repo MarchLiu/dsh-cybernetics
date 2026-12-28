@@ -18,15 +18,13 @@
  *    the plugin now only builds/validates/writes (parseRecommendation →
  *    validatePickEfforts → recommendationApplyOps), it never calls an LLM
  *    and never spawns an agent.
- *  - vendor entries (OpenAI / Claude / Gemini / DeepSeek / Kimi / Qwen /
- *    Minimax) — per-vendor recommended combinations with
- *    full data: per-role model + reasoning effort (heterogeneous tokens:
- *    OpenAI/Minimax five-level low/medium/high/xhigh/max, DeepSeek thinking
- *    switch, others model default), upgrade tier, availability fallback,
- *    per-role rationale, per-vendor note (⚠️ caveats), and VARIANTS (Claude
- *    常规/高要求, Qwen A/B/C, DeepSeek 仅本家/verify 外置, Kimi 长期/最高验收).
- *    Selecting a preset applies its DEFAULT variant (variants[0]);
- *    the outcome record discloses the variant applied and the remaining ones.
+ *  - vendor entries — four lightweight 「厂商 Lite」 combinations
+ *    (智谱 Lite / DeepSeek Lite / MiniMax Lite / Kimi Lite) built from models
+ *    and reasoning-effort tiers that exist in THIS deployment's live catalog:
+ *    per-role model + reasoningEffort, per-role rationale and per-preset note
+ *    (⚠️ caveats), plus one default VARIANT (variants[0]). Selecting a preset
+ *    applies its DEFAULT variant; the outcome record discloses the variant
+ *    applied and the remaining ones.
  *
  * SESSION SCOPE (user ruling 2026-11-06, highest priority): the session agent
  * is NOT part of this feature. The user manages the session model themselves
@@ -104,16 +102,10 @@ export const PRESET_RECOMMEND_TOOL_NAME = 'preset_recommend'
 /** Stable option ids, in dropdown order. The client mirrors these ids. */
 export const PRESET_IDS = [
   PRESET_AUTO_ID,
-  'openai',
-  'claude',
-  'gemini',
-  'deepseek',
-  'kimi',
-  'qwen',
-  'minimax',
-  'glm',
-  'builtin-glm-light',
-  'builtin-deepseek-fast',
+  'builtin-zhipu-lite',
+  'builtin-deepseek-lite',
+  'builtin-minimax-lite',
+  'builtin-kimi-lite',
 ] as const
 
 export type PresetId = (typeof PRESET_IDS)[number]
@@ -198,353 +190,110 @@ export const CROSS_VENDOR_PRINCIPLES: string[] = [
 ]
 
 /**
- * The vendor registry (v0.17: the vendors' published combinations, collected
- * 2026-11-06; v0.19.1 naming audit 2026-11-07). The audit re-grounded every
- * `model` id against (a) the vendors' official API model lists and (b) THIS
- * deployment's live catalog: catalog-covered families (DeepSeek, Kimi, GLM)
- * use verbatim catalog ids (provider+model both hit);
- * off-catalog vendors (OpenAI / Anthropic / Google / Qwen / MiniMax) keep
- * their vendor provider id with officially confirmed API ids (Anthropic's
- * product-name forms — Sonnet-5.5/Opus-5.5/… — became the lowercase-hyphen
- * API ids claude-*-5-5 / claude-fable-5-1; Qwen's qwen-turbo is gone, so the
- * trio is the current qwen3.7-plus / qwen3.8-max / qwen3.8-flash; OpenAI /
- * Gemini / MiniMax ids verified correct as-is). Each entry's `source` names
- * the official page checked and its `note` carries the audit disclosure.
- * Selecting a READY preset applies its DEFAULT variant's task/verify/triage
- * roles (model + effort) to the flat volatile fields; the session suggestion
- * travels with the variant as reference data only. DeepSeek deliberately
- * publishes two variants (in-house stack vs external verify); Kimi/Qwen
- * carry the multi-variant ladders. Gemini resolves 「家族 + 最新版本」 at
- * runtime, so its ids are family-latest tokens rather than pinned versions.
+ * The vendor registry: four deployment-verified 「厂商 Lite」 presets
+ * (智谱 / DeepSeek / MiniMax / Kimi) whose provider, model id and effort token
+ * are all checked against THIS deployment's live provider catalog and effort
+ * maps. Each preset has a single default variant; the normalization loop
+ * below enforces `preset.roles === preset.variants[0].roles`.
  *
- * Registry policy (v0.25.7 user ruling): the built-in registry ships only
- * presets a public deployment can actually use — entries whose provider and
- * model combination is generally accessible from the vendors' public API.
- * Any deployment- or user-specific combination does not belong here: it is
- * served by the existing custom-preset mechanism (「保存为自定义方案」,
- * customPresets config field, per-deployment user data) instead. Preset ids
- * that were removed in the past keep safe no-write degradation via the
- * LEGACY_REMOVED_PRESET handler in src/index.ts, and already-applied
- * flat fields are never touched by a registry change. A future preset for
- * any vendor would only be assessed from a publicly accessible
- * account/provider directory — an open option, not a committed feature.
+ * Registry policy: entries removed from PRESET_IDS (the old openai/claude/
+ * gemini/deepseek/kimi/qwen/minimax/glm vendor entries and the earlier
+ * builtin-glm-light / builtin-deepseek-fast copies) are simply absent from
+ * the registry — presetById() returns undefined for them, the selection
+ * handler ignores an unknown presetPlan without touching role fields, and
+ * already-applied flat fields are never touched by a registry change. The
+ * institutional `volcano-coding-plan` additionally keeps its targeted legacy
+ * degraded-record handler in src/index.ts. Deployment-specific combinations
+ * belong to customPresets (「保存为自定义方案」) or to user-owned edits of
+ * this registry, never to off-catalog provider ids.
  */
 export const VENDOR_PRESETS: VendorPreset[] = [
   {
-    id: 'openai',
-    label: 'OpenAI',
-    description: 'OpenAI 官方针对 cybernetic 循环（规划-执行-验证-分拣）推荐的组合：gpt-6.1-sol 承担 task/verify，gpt-6-luna 承担 triage；effort 五档 low/medium/high/xhigh/max（astra/6.1-sol 不支持 none）。',
-    source: 'https://developers.openai.com/api/docs/models',
+    id: 'builtin-zhipu-lite',
+    label: '智谱 Lite',
+    description: '智谱轻量组合（provider 一律 zai-coding-cn）：task glm-5.3-flash(effort high) / verify glm-5.3(effort high) / triage glm-5.3-flash(effort off)。Flash 承担执行与分拣以压低延迟和成本，glm-5.3 只用在 verify 审计位。',
     status: 'ready',
     roles: {
-      task: {
-        provider: 'openai', model: 'gpt-6.1-sol', reasoningEffort: 'medium',
-        upgradeTo: 'gpt-6.1-sol (high/xhigh)',
-        rationale: 'task 承担主要执行工作：6.1-sol 主力档 medium 起步，难题逐级升到 xhigh。',
-      },
-      verify: {
-        provider: 'openai', model: 'gpt-6.1-sol', reasoningEffort: 'high',
-        upgradeTo: 'gpt-6.1-sol (xhigh)',
-        rationale: 'verify 与 task 同模型但高一档 effort，以更强思考深度增强审计判断力。',
-      },
-      triage: {
-        provider: 'openai', model: 'gpt-6-luna', reasoningEffort: 'low',
-        upgradeTo: 'gpt-6-luna (medium)',
-        rationale: 'triage 是轻量分拣：luna 低档足够，成本敏感。',
-      },
+      task: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', reasoningEffort: 'high', rationale: 'task 用 Flash high：成本约为满血版零头，执行主力。' },
+      verify: { provider: 'zai-coding-cn', model: 'glm-5.3', reasoningEffort: 'high', rationale: 'verify 用 glm-5.3 high 增强审计判断力。' },
+      triage: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', reasoningEffort: 'off', rationale: 'triage 走 off 真非思考档，四分类小任务零思考开销。' },
     },
     variants: [{
       id: 'standard',
       label: '标准组合',
       roles: {
-        task: { provider: 'openai', model: 'gpt-6.1-sol', reasoningEffort: 'medium', upgradeTo: 'gpt-6.1-sol (high/xhigh)', rationale: '主力执行模型，effort 五档可调。' },
-        verify: { provider: 'openai', model: 'gpt-6.1-sol', reasoningEffort: 'high', upgradeTo: 'gpt-6.1-sol (xhigh)', rationale: 'verify 高一档 effort 增强审计判断力。' },
-        triage: { provider: 'openai', model: 'gpt-6-luna', reasoningEffort: 'low', upgradeTo: 'gpt-6-luna (medium)', rationale: '轻量分拣。' },
+        task: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', reasoningEffort: 'high', rationale: 'task 用 Flash high：成本约为满血版零头，执行主力。' },
+        verify: { provider: 'zai-coding-cn', model: 'glm-5.3', reasoningEffort: 'high', rationale: 'verify 用 glm-5.3 high 增强审计判断力。' },
+        triage: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', reasoningEffort: 'off', rationale: 'triage 走 off 真非思考档，四分类小任务零思考开销。' },
       },
-      session: { provider: 'openai', model: 'gpt-6-astra', reasoningEffort: 'high', upgradeTo: 'gpt-6-astra (xhigh/max)', rationale: 'session 主脑用旗舰 astra（仅参考）。' },
     }],
-    note: 'effort 五档：low/medium/high/xhigh/max；gpt-6-astra 与 gpt-6.1-sol 不支持 none 档（官方迁移指引：改用 low）。v0.19.1 核对：gpt-6-astra（旗舰）/ gpt-6.1-sol（6.1 代主力）/ gpt-6-luna（轻量档）均为官方现行 API id，非编造名；本部署目录未含 openai，需部署侧具备对应 provider 方可应用。',
+    note: 'effort 说明：glm-5.3 与 glm-5.3-flash 的 minimal/low/medium/high 在 wire 上全部映射为 high，唯一真非思考档是 off（triage 选 off 而非 low/medium 正是为此）；本方案刻意不含 glm-5.4 旗舰档（偏慢）。需部署侧具备 zai-coding-cn 渠道方可应用。',
     sessionNote: PRESET_SESSION_NOTE,
   },
   {
-    id: 'claude',
-    label: 'Claude',
-    description: 'Anthropic 官方组合（单家族跨代际）：常规 = task claude-sonnet-5-5 / verify claude-opus-5-5 / triage claude-haiku-5-5；高要求 = task claude-opus-5-5 / verify claude-fable-5-1 / triage claude-haiku-5-5。',
-    source: 'https://platform.claude.com/docs/en/models/overview',
+    id: 'builtin-deepseek-lite',
+    label: 'DeepSeek Lite',
+    description: 'DeepSeek 官方轻量组合（provider 一律 deepseek-official，模型全用 deepseek-flash）：task deepseek-flash(effort high) / verify deepseek-flash(effort high) / triage deepseek-flash(effort low)。全 Flash 拉满吞吐，verify/task 用 high 保质量。',
     status: 'ready',
     roles: {
-      task: { provider: 'anthropic', model: 'claude-sonnet-5-5', rationale: '常规档 task 用 Sonnet 5.5（claude-sonnet-5-5）：性价比主力。' },
-      verify: { provider: 'anthropic', model: 'claude-opus-5-5', fallback: 'claude-fable-5-1', rationale: 'verify 配置更强的模型（Opus 5.5）以增强审计判断力。' },
-      triage: { provider: 'anthropic', model: 'claude-haiku-5-5', rationale: '轻量分拣。' },
-    },
-    variants: [
-      {
-        id: 'standard',
-        label: '常规',
-        roles: {
-          task: { provider: 'anthropic', model: 'claude-sonnet-5-5', rationale: '性价比主力执行。' },
-          verify: { provider: 'anthropic', model: 'claude-opus-5-5', fallback: 'claude-fable-5-1', rationale: 'verify 高一档增强审计判断力。' },
-          triage: { provider: 'anthropic', model: 'claude-haiku-5-5', rationale: '轻量分拣。' },
-        },
-        session: { provider: 'anthropic', model: 'claude-opus-5-5', rationale: 'session 主脑用 Opus 5.5（仅参考）。' },
-      },
-      {
-        id: 'demanding',
-        label: '高要求',
-        roles: {
-          task: { provider: 'anthropic', model: 'claude-opus-5-5', rationale: '高要求场景 task 直接上 Opus 5.5。' },
-          verify: { provider: 'anthropic', model: 'claude-fable-5-1', rationale: 'verify 用最强判断档 Fable 5.1（claude-fable-5-1，官方定位 demanding reasoning / long-horizon agentic）。' },
-          triage: { provider: 'anthropic', model: 'claude-haiku-5-5', rationale: '轻量分拣不变。' },
-        },
-        session: { provider: 'anthropic', model: 'claude-fable-5-1', rationale: 'session 主脑用 Fable 5.1（仅参考）。' },
-      },
-    ],
-    note: 'v0.19.1 命名核对：官方 API id 一律小写连字符——claude-sonnet-5-5 / claude-opus-5-5 / claude-haiku-5-5 / claude-fable-5-1（旧文案的 Sonnet-5.5 等商品名形式已更正为 API id；Fable 5.1 为真实产品线，非编造）。本部署目录未含 anthropic，需部署侧具备对应 provider 方可应用。',
-    sessionNote: PRESET_SESSION_NOTE,
-  },
-  {
-    id: 'gemini',
-    label: 'Gemini',
-    description: 'Google 官方组合（家族 + 最新版本，运行时解析，不硬编码旧版本号）：task Flash、verify Pro（或高配 Flash + 严格 Prompt）、triage Flash。',
-    source: 'https://ai.google.dev/gemini-api/docs/models',
-    status: 'ready',
-    roles: {
-      task: { provider: 'google', model: 'gemini-flash-latest', rationale: '上下文对齐：task 用最新 Flash，速度吞吐优先。' },
-      verify: { provider: 'google', model: 'gemini-pro-latest', fallback: 'gemini-flash-latest + 严格 Prompt', rationale: '严谨审查用最新 Pro；退而求其次用高配 Flash 配严格审查 Prompt。' },
-      triage: { provider: 'google', model: 'gemini-flash-latest', rationale: '轻量路由。' },
+      task: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high', rationale: 'task 用 Flash + high effort：速度快且思考深度足够。' },
+      verify: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high', rationale: 'verify 用 Flash high 增强审计判断力（不用非法的 thinking 档）。' },
+      triage: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'low', rationale: '轻量分拣 low 档，压 wall-clock。' },
     },
     variants: [{
       id: 'standard',
       label: '标准组合',
       roles: {
-        task: { provider: 'google', model: 'gemini-flash-latest', rationale: '速度吞吐。' },
-        verify: { provider: 'google', model: 'gemini-pro-latest', fallback: 'gemini-flash-latest + 严格 Prompt', rationale: '严谨审查。' },
-        triage: { provider: 'google', model: 'gemini-flash-latest', rationale: '轻量路由。' },
+        task: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high', rationale: 'task 用 Flash + high effort：速度快且思考深度足够。' },
+        verify: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high', rationale: 'verify 用 Flash high 增强审计判断力（不用非法的 thinking 档）。' },
+        triage: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'low', rationale: '轻量分拣 low 档，压 wall-clock。' },
       },
-      session: { provider: 'google', model: 'gemini-pro-latest', rationale: 'session 主脑用最新 Pro（仅参考）。' },
     }],
-    note: 'v0.19.1 核对：gemini-flash-latest / gemini-pro-latest 家族别名在官方模型枚举中仍有效，当前代际旗舰为 gemini-4-argon、Flash 当代为 gemini-3.8-flash（*-latest 由部署目录在运行时解析到最新稳定版，无需硬编码版本号）；verify 也可用高配 Flash + 严格 Prompt 替代 Pro（Flash 别名默认开启 thinking，成本敏感时留意）。本部署目录未含 google，需部署侧具备对应 provider 方可应用。',
+    note: 'DeepSeek 官方适配器合法 effort 仅 off/low/high/max（不支持 thinking/minimal/medium，旧内置 deepseek 方案的 thinking 档已废弃）。本方案只走 deepseek-official（不再使用 deepseek-account 第二计费渠道），需部署侧配置好 DEEPSEEK_API_KEY 方可应用。',
     sessionNote: PRESET_SESSION_NOTE,
   },
   {
-    id: 'deepseek',
-    label: 'DeepSeek',
-    description: 'DeepSeek 官方组合（两个变体，已对齐官方 API id 与本部署目录）：仅本家栈 = verify deepseek-v4-pro(thinking)、task deepseek-v4-pro(视难度切 thinking)、triage deepseek-flash；verify 外置 = verify 优先 Claude Opus / GPT 旗舰 / Gemini Pro。',
-    source: 'https://api-docs.deepseek.com/quick_start/pricing/',
+    id: 'builtin-minimax-lite',
+    label: 'MiniMax Lite',
+    description: 'MiniMax 轻量组合（provider 为 minimax-cn）：task MiniMax-M3.1-Flash(effort high) / verify DeepSeek-Flash(effort high) / triage MiniMax-M3.1-Flash(effort low)。Flash 系承担执行与分拣，verify 换同渠道 DeepSeek-Flash 形成模型差异。',
     status: 'ready',
     roles: {
-      task: { provider: 'deepseek-official', model: 'deepseek-v4-pro', fallback: 'deepseek-v4-pro (thinking)', rationale: '默认非 thinking 起步，按任务难度切换 thinking 档。' },
-      verify: { provider: 'deepseek-official', model: 'deepseek-v4-pro', reasoningEffort: 'thinking', fallback: 'deepseek-flash', rationale: 'verify 常开 thinking 档，审计岗不省这一层。' },
-      triage: { provider: 'deepseek-official', model: 'deepseek-flash', rationale: '轻量分拣用 Flash 非思考档。' },
-    },
-    variants: [
-      {
-        id: 'in-house',
-        label: '仅本家',
-        roles: {
-          task: { provider: 'deepseek-official', model: 'deepseek-v4-pro', fallback: 'deepseek-v4-pro (thinking)', rationale: '视难度切 thinking。' },
-          verify: { provider: 'deepseek-official', model: 'deepseek-v4-pro', reasoningEffort: 'thinking', fallback: 'deepseek-flash', rationale: 'verify 常开 thinking。' },
-          triage: { provider: 'deepseek-official', model: 'deepseek-flash', rationale: '轻量分拣。' },
-        },
-        session: { provider: 'deepseek-official', model: 'deepseek-v4-pro (非 thinking)', fallback: 'deepseek-flash', rationale: 'session 用 deepseek-v4-pro 非思考档或 deepseek-flash（仅参考）。' },
-      },
-      {
-        id: 'external-verify',
-        label: 'verify 外置',
-        roles: {
-          task: { provider: 'deepseek-official', model: 'deepseek-v4-pro', fallback: 'deepseek-v4-pro (thinking)', rationale: '本家 task 不变。' },
-          verify: { provider: 'anthropic', model: 'claude-opus-5-5', fallback: 'gpt-6-astra / gemini-pro-latest', rationale: 'verify 优先外置旗舰（Claude Opus / GPT 旗舰 / Gemini Pro），配置更强的模型以增强审计判断力。' },
-          triage: { provider: 'deepseek-official', model: 'deepseek-flash', rationale: '轻量分拣。' },
-        },
-        session: { provider: 'deepseek-official', model: 'deepseek-v4-pro (非 thinking)', fallback: 'deepseek-flash', rationale: 'session 用 deepseek-v4-pro 非思考档或 deepseek-flash（仅参考）。' },
-      },
-    ],
-    note: '成本不应成为降级 verify 的理由；官方现行 API id 只有 deepseek-v4-pro 与 deepseek-flash（v0.19.1 核对：旧文案的 V4-Flash 已由 deepseek-flash/V4.1-Flash 接替，R1、V3.2 已不在官方目录，相应兜底一并更正），两者均支持 thinking/非 thinking 双模切换；thinking 档按部署目录实际提供的档位 id 应用，未提供时按模型默认执行。本部署 provider 为 deepseek-official（deepseek-account 为同款另一计费渠道）。',
-    sessionNote: PRESET_SESSION_NOTE,
-  },
-  {
-    id: 'kimi',
-    label: 'Kimi',
-    description: 'Moonshot 官方组合（两个变体，已对齐本部署 kimi 目录）：长期组合 = task/triage kimi-for-coding-highspeed + verify k3（代际差异保独立）；最高验收质量 = verify 改 k3-256k。',
-    source: 'https://platform.kimi.ai/docs/models',
-    status: 'ready',
-    roles: {
-      task: { provider: 'kimi', model: 'kimi-for-coding-highspeed', rationale: '高速执行主力（本部署目录内的高速 coding 档）。' },
-      verify: { provider: 'kimi', model: 'k3', fallback: 'k3-256k', rationale: 'verify 用上一代 k3：配置差异化模型增强审计判断力；最高验收质量可换 k3-256k。' },
-      triage: { provider: 'kimi', model: 'kimi-for-coding-highspeed', rationale: '轻量分拣同执行主力（高速版成本低）。' },
-    },
-    variants: [
-      {
-        id: 'long-term',
-        label: '长期组合',
-        roles: {
-          task: { provider: 'kimi', model: 'kimi-for-coding-highspeed', rationale: '高速执行主力。' },
-          verify: { provider: 'kimi', model: 'k3', fallback: 'k3-256k', rationale: '代际差异保独立。' },
-          triage: { provider: 'kimi', model: 'kimi-for-coding-highspeed', rationale: '轻量分拣。' },
-        },
-        session: { provider: 'kimi', model: 'kimi-for-coding-highspeed', rationale: 'session 同执行主力（仅参考）。' },
-      },
-      {
-        id: 'max-acceptance',
-        label: '最高验收质量',
-        roles: {
-          task: { provider: 'kimi', model: 'kimi-for-coding-highspeed', rationale: '执行主力不变。' },
-          verify: { provider: 'kimi', model: 'k3-256k', rationale: 'verify 升级到目录内当代最强 k3-256k（原方案 kimi-k3.1-pro 不在部署目录，就近替换并披露）。' },
-          triage: { provider: 'kimi', model: 'kimi-for-coding-highspeed', rationale: '轻量分拣。' },
-        },
-        session: { provider: 'kimi', model: 'kimi-for-coding-highspeed', rationale: 'session 同执行主力（仅参考）。' },
-      },
-    ],
-    note: 'v0.19.1 就近替换披露：原方案的 kimi-k3.1-pro(-highspeed) 在本部署 kimi 目录不存在（官方平台虽有 kimi-k3.1-pro，但部署目录未接入，不编造 id），高速执行档以 kimi-for-coding-highspeed、当代最强验收档以 k3-256k 就近替换。K2 系列官方公告 2026-10-31 起停止新用户接入、计划 2026 年底前全量退役——本部署 kimi 渠道现仍提供 kimi-for-coding(-highspeed)（K2.7 Code），退役窗口内可用、请留意迁移；k3（上一代）与 k3-256k（当代 K3 全量档）的代际差异是该方案 independence 的来源。',
-    sessionNote: PRESET_SESSION_NOTE,
-  },
-  {
-    id: 'qwen',
-    label: 'Qwen',
-    description: '阿里 Qwen 官方组合（三档，2026-11 当代代际）：A = task qwen3.7-plus/verify qwen3.8-max/triage qwen3.8-flash；B = task max/verify max(或深度思考)/triage plus；C = task flash/verify plus/triage flash。旧系列 qwen-plus/qwen-max 仍可调用但已列入旧版（qwen-max 32k 且无思考档），qwen-turbo 已由 flash 系接替。',
-    source: 'https://www.alibabacloud.com/help/zh/model-studio/text-generation-model',
-    status: 'ready',
-    roles: {
-      task: { provider: 'qwen', model: 'qwen3.7-plus', upgradeTo: 'qwen3.8-max', rationale: 'A 档：plus 执行（官方默认推荐档），max 留给 verify。' },
-      verify: { provider: 'qwen', model: 'qwen3.8-max', fallback: 'qwen3.8-max（深度思考）', rationale: 'verify 恒用 max 档；⚠️ 绝不用 Flash（幻觉共振）。' },
-      triage: { provider: 'qwen', model: 'qwen3.8-flash', rationale: '轻量分拣。' },
-    },
-    variants: [
-      {
-        id: 'a',
-        label: 'A（均衡）',
-        roles: {
-          task: { provider: 'qwen', model: 'qwen3.7-plus', upgradeTo: 'qwen3.8-max', rationale: 'plus 执行。' },
-          verify: { provider: 'qwen', model: 'qwen3.8-max', fallback: 'qwen3.8-max（深度思考）', rationale: 'max 审计。' },
-          triage: { provider: 'qwen', model: 'qwen3.8-flash', rationale: 'flash 分拣。' },
-        },
-        session: { provider: 'qwen', model: 'qwen3.8-max', rationale: 'session max（仅参考）。' },
-      },
-      {
-        id: 'b',
-        label: 'B（高要求）',
-        roles: {
-          task: { provider: 'qwen', model: 'qwen3.8-max', rationale: 'max 执行。' },
-          verify: { provider: 'qwen', model: 'qwen3.8-max', fallback: 'qwen3.8-max（深度思考）', rationale: 'max（或深度思考）审计。' },
-          triage: { provider: 'qwen', model: 'qwen3.7-plus', rationale: 'plus 分拣。' },
-        },
-        session: { provider: 'qwen', model: 'qwen3.8-max', rationale: 'session max（仅参考）。' },
-      },
-      {
-        id: 'c',
-        label: 'C（轻量）',
-        roles: {
-          task: { provider: 'qwen', model: 'qwen3.8-flash', rationale: 'flash 执行（轻量场景）。' },
-          verify: { provider: 'qwen', model: 'qwen3.7-plus', rationale: 'plus 审计（verify 底线，绝不用 Flash）。' },
-          triage: { provider: 'qwen', model: 'qwen3.8-flash', rationale: 'flash 分拣。' },
-        },
-        session: { provider: 'qwen', model: 'qwen3.7-plus', rationale: 'session plus（仅参考）。' },
-      },
-    ],
-    note: '⚠️ verify 绝不用 Flash 档（qwen3.8-flash/qwen-flash；幻觉共振：轻模型审计重模型输出会互相放大幻觉）；verify 档恒 ≥ task。v0.19.1 命名核对：qwen-turbo 已从官方目录下架（由 flash 系接替），qwen-plus/qwen-max 转入旧版（qwen-max 32k 且无思考档），故整表换用官方当前推荐的 qwen3.7-plus / qwen3.8-max / qwen3.8-flash。本部署目录未含 qwen，需部署侧具备对应 provider 方可应用。',
-    sessionNote: PRESET_SESSION_NOTE,
-  },
-  {
-    id: 'minimax',
-    label: 'Minimax',
-    description: 'Minimax 官方组合：task M3.1-Flash(effort high，可升 xhigh) / verify M3 / triage M3.1-Flash(effort low，可升 medium)；session M3（参考）。',
-    source: 'https://platform.minimax.io/docs/guides/text-generation',
-    status: 'ready',
-    roles: {
-      task: { provider: 'minimax', model: 'MiniMax-M3.1-Flash', reasoningEffort: 'high', upgradeTo: 'MiniMax-M3.1-Flash (xhigh)', rationale: 'Flash 执行主力，effort high 起步。' },
-      verify: { provider: 'minimax', model: 'MiniMax-M3', rationale: 'verify 用当代旗舰 M3：判断力强、能承认不确定性。' },
-      triage: { provider: 'minimax', model: 'MiniMax-M3.1-Flash', reasoningEffort: 'low', upgradeTo: 'MiniMax-M3.1-Flash (medium)', rationale: '轻量分拣 low 档。' },
+      task: { provider: 'minimax-cn', model: 'MiniMax-M3.1-Flash', reasoningEffort: 'high', rationale: 'MiniMax-M3.1-Flash high：Flash 执行主力。' },
+      verify: { provider: 'minimax-cn', model: 'DeepSeek-Flash', reasoningEffort: 'high', rationale: 'verify 用同渠道 DeepSeek-Flash high：模型家族差异带来审计独立性。' },
+      triage: { provider: 'minimax-cn', model: 'MiniMax-M3.1-Flash', reasoningEffort: 'low', rationale: '轻量分拣 low 档。' },
     },
     variants: [{
       id: 'standard',
       label: '标准组合',
       roles: {
-        task: { provider: 'minimax', model: 'MiniMax-M3.1-Flash', reasoningEffort: 'high', upgradeTo: 'MiniMax-M3.1-Flash (xhigh)', rationale: 'Flash 执行。' },
-        verify: { provider: 'minimax', model: 'MiniMax-M3', rationale: 'M3 审计。' },
-        triage: { provider: 'minimax', model: 'MiniMax-M3.1-Flash', reasoningEffort: 'low', upgradeTo: 'MiniMax-M3.1-Flash (medium)', rationale: '轻量分拣。' },
+        task: { provider: 'minimax-cn', model: 'MiniMax-M3.1-Flash', reasoningEffort: 'high', rationale: 'MiniMax-M3.1-Flash high：Flash 执行主力。' },
+        verify: { provider: 'minimax-cn', model: 'DeepSeek-Flash', reasoningEffort: 'high', rationale: 'verify 用同渠道 DeepSeek-Flash high：模型家族差异带来审计独立性。' },
+        triage: { provider: 'minimax-cn', model: 'MiniMax-M3.1-Flash', reasoningEffort: 'low', rationale: '轻量分拣 low 档。' },
       },
-      session: { provider: 'minimax', model: 'MiniMax-M3', rationale: 'session 用 M3（仅参考）。' },
     }],
-    note: 'verify 必须能承认不确定性（M3 的校准优于 Flash）；缓存读 4 倍差价——同前缀的重复轮次成本敏感，triage effort 保持 low。v0.19.1 核对：MiniMax-M3 与 MiniMax-M3.1-Flash 均为官方 API model 枚举内的真实 id（M3.1-Flash 为 M 系最新，支持思考深度调节）；本部署目录未含 minimax，需部署侧具备对应 provider 方可应用。',
+    note: 'provider id 是本部署的 minimax-cn（不是官方直连的 minimax，后者不在本机 provider 目录）；verify 模型 DeepSeek-Flash 大小写敏感，必须与目录逐字一致；两个模型均支持 off/minimal/low/medium/high/max，此处统一取 high/low。需部署侧具备 minimax-cn 渠道。',
     sessionNote: PRESET_SESSION_NOTE,
   },
   {
-    id: 'glm',
-    label: 'GLM',
-    description: '智谱 GLM 官方组合（两个变体，provider 一律 zai-coding-cn）：标准组合 = task glm-5.3-flash(effort high，可升 glm-5.3 max) / verify glm-5.3(effort max) / triage glm-5.3-flash(effort low)；重活命名角色（frontend 等）= task/verify glm-5.3(effort max) / triage glm-5.3-flash(effort low)；session glm-5.3(effort high，参考)。',
+    id: 'builtin-kimi-lite',
+    label: 'Kimi Lite',
+    description: 'Kimi 轻量组合（provider kimi）：task/verify/triage 统一 k3.2-flash，effort 分别 high / high / low。单一轻量高速模型覆盖三个子角色，triage 降档省成本。',
     status: 'ready',
     roles: {
-      task: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', reasoningEffort: 'high', upgradeTo: 'glm-5.3 (max)', rationale: '量最大的角色，effort 杠杆收益最大处；不用 low 兜底——太弱触发 verify 拒绝循环反而更贵；Flash 上 high 思考成本约是 5.3 的 1/10。' },
-      verify: { provider: 'zai-coding-cn', model: 'glm-5.3', reasoningEffort: 'max', rationale: '全系统最不该省的位置：假阳性静默污染整个循环；只跑 full 轮、调用量低，max token 溢价付得起；测量点多花计算=降低测量噪声。' },
-      triage: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', reasoningEffort: 'low', rationale: '四分类小输入小输出，机制性工作；在轮次收敛关键路径上，low 顺带压 wall-clock。' },
-    },
-    variants: [
-      {
-        id: 'standard',
-        label: '标准组合',
-        roles: {
-          task: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', reasoningEffort: 'high', upgradeTo: 'glm-5.3 (max)', rationale: 'Flash 执行主力，effort high；难题升 glm-5.3 max。' },
-          verify: { provider: 'zai-coding-cn', model: 'glm-5.3', reasoningEffort: 'max', rationale: 'verify 恒 glm-5.3 max：审计岗不省这一层。' },
-          triage: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', reasoningEffort: 'low', rationale: '轻量分拣 low 档。' },
-        },
-        session: { provider: 'zai-coding-cn', model: 'glm-5.3', reasoningEffort: 'high', rationale: '规划/brief 写作受益于思考，但外环、用户面对面，max 延迟和 token 不值；high 档做 fallback 执行者也够用（仅参考）。' },
-      },
-      {
-        id: 'heavy-named-roles',
-        label: '重活命名角色（frontend 等）',
-        roles: {
-          task: { provider: 'zai-coding-cn', model: 'glm-5.3', reasoningEffort: 'max', rationale: '官方建议复杂 coding 用 max；按需触发，只在难 subgoal 上生效。' },
-          verify: { provider: 'zai-coding-cn', model: 'glm-5.3', reasoningEffort: 'max', rationale: 'verify 与 task 同级 max，以最高思考档增强审计判断力。' },
-          triage: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', reasoningEffort: 'low', rationale: '轻量分拣不变。' },
-        },
-        session: { provider: 'zai-coding-cn', model: 'glm-5.3', reasoningEffort: 'high', rationale: 'session 同标准组合（仅参考）。' },
-      },
-    ],
-    note: '命名角色（frontend 等）的 glm-5.3 max effort 只按需生效（智能选择命中难 subgoal 时），避免全量 max；verify 恒 glm-5.3 max，成本不构成降级理由。',
-    sessionNote: PRESET_SESSION_NOTE,
-  },
-  {
-    id: 'builtin-glm-light',
-    label: '轻量级GLM',
-    description: '用户自定义轻量 GLM 组合（provider 一律 zai-coding-cn）：task glm-5.3-flash / verify glm-5.3(effort medium) / triage glm-5.3-flash(effort minimal)。任务以 flash 为主、verify 只做中档强化，最小化单轮成本。',
-    status: 'ready',
-    roles: {
-      task: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', rationale: '量最大的角色用 Flash：成本低、速度快。' },
-      verify: { provider: 'zai-coding-cn', model: 'glm-5.3', reasoningEffort: 'medium', rationale: 'verify 升到 glm-5.3 中档 effort，配置更强的模型以增强审计判断力。' },
-      triage: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', reasoningEffort: 'minimal', rationale: '轻量分拣走 minimal effort，压成本与 wall-clock。' },
+      task: { provider: 'kimi', model: 'k3.2-flash', reasoningEffort: 'high', rationale: 'k3.2-flash high：轻量执行主力，延迟低。' },
+      verify: { provider: 'kimi', model: 'k3.2-flash', reasoningEffort: 'high', rationale: 'verify 同模型 high 档：保持审计思考强度。' },
+      triage: { provider: 'kimi', model: 'k3.2-flash', reasoningEffort: 'low', rationale: 'triage low 档轻量分拣。' },
     },
     variants: [{
       id: 'standard',
       label: '标准组合',
       roles: {
-        task: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', rationale: 'Flash 执行主力。' },
-        verify: { provider: 'zai-coding-cn', model: 'glm-5.3', reasoningEffort: 'medium', rationale: 'verify glm-5.3 medium：轻量场景下的审计底线。' },
-        triage: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', reasoningEffort: 'minimal', rationale: '轻量分拣 minimal。' },
+        task: { provider: 'kimi', model: 'k3.2-flash', reasoningEffort: 'high', rationale: 'k3.2-flash high：轻量执行主力，延迟低。' },
+        verify: { provider: 'kimi', model: 'k3.2-flash', reasoningEffort: 'high', rationale: 'verify 同模型 high 档：保持审计思考强度。' },
+        triage: { provider: 'kimi', model: 'k3.2-flash', reasoningEffort: 'low', rationale: 'triage low 档轻量分拣。' },
       },
     }],
-    note: '源自用户自定义方案「轻量级GLM」的内置化副本（roles 照抄，id 固定为 builtin-glm-light）；provider zai-coding-cn 需部署侧具备对应渠道方可应用。',
-    sessionNote: PRESET_SESSION_NOTE,
-  },
-  {
-    id: 'builtin-deepseek-fast',
-    label: 'deepseek 快速',
-    description: '用户自定义 DeepSeek 快速组合：task deepseek-official/deepseek-flash / verify deepseek-official/deepseek-flash(effort high) / triage deepseek-account/deepseek-flash(effort low)。全 Flash 档拉满速度，verify 以 high effort 增强审计判断力。',
-    status: 'ready',
-    roles: {
-      task: { provider: 'deepseek-official', model: 'deepseek-flash', rationale: 'Flash 档执行主力：速度优先。' },
-      verify: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high', rationale: 'verify 同模型但开 high effort，以更强思考深度增强审计判断力。' },
-      triage: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'low', rationale: '轻量分拣 low 档（deepseek-account 为同款另一计费渠道）。' },
-    },
-    variants: [{
-      id: 'standard',
-      label: '标准组合',
-      roles: {
-        task: { provider: 'deepseek-official', model: 'deepseek-flash', rationale: 'Flash 执行主力。' },
-        verify: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high', rationale: 'verify high effort 审计。' },
-        triage: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'low', rationale: '轻量分拣。' },
-      },
-    }],
-    note: '源自用户自定义方案「deepseek 快速」的内置化副本（roles 照抄，id 固定为 builtin-deepseek-fast）；triage 走 deepseek-account 渠道，需部署侧具备 deepseek-official / deepseek-account 两个 provider 方可应用。',
+    note: 'kimi/k3.2-flash 的合法 effort 档位为 off/low/high/max（不支持 minimal/medium），本方案取 high 与 low，全部落在合法目录内。需部署侧具备 kimi 渠道。',
     sessionNote: PRESET_SESSION_NOTE,
   },
 ]

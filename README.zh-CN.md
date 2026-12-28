@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) | [English](README.md)
 
-![version](https://img.shields.io/badge/version-0.10.0-blue) ![protocol](https://img.shields.io/badge/license-MIT-lightgrey) ![platform](https://img.shields.io/badge/platform-DSH%20plugin-9b59b6)
+![version](https://img.shields.io/badge/version-0.40.0-blue) ![protocol](https://img.shields.io/badge/license-MIT-lightgrey) ![platform](https://img.shields.io/badge/platform-DSH%20plugin-9b59b6)
 
 **dsh-cybernetics 是一个把多 agent 协作明确设计成控制回路的 DSH 插件**：session goal 作为 agent 的思考产物持久存在，task agent 行动、verify agent 测量、triage agent 分诊，controller 在轮间推进，用户通过对话完成外环校准——目标、行动、测量、校准的负反馈闭环。
 
@@ -197,7 +197,7 @@ goal 一经存在不再原地修改。`revise` 是唯一的改目标动词（必
 
 ### 预置方案（`presetPlan`，v0.17）
 
-设置卡片新增「预置方案」下拉，共 9 个选项：**根据现有配置自动推荐** + 八家**厂商方案**（OpenAI / Claude / Gemini / DeepSeek / Kimi / Qwen / Minimax / GLM，全量数据见 `src/modelPresets.ts`）。选择写入 volatile `presetPlan` 字段；插件在 `loader/volatile-update` 上对每次变更**一次性（one-shot）解析**，把结果应用到 task/verify/triage 的扁平模型 + 思考强度字段（即下方各角色分组渲染的字段），结果记录写入 volatile `presetRecommendation`，在下拉框下方渲染。
+设置卡片新增「预置方案」下拉，共 5 个选项：**根据现有配置自动推荐** + 四家**厂商 Lite 方案**（智谱 Lite / DeepSeek Lite / MiniMax Lite / Kimi Lite，全量数据见 `src/modelPresets.ts`）。选择写入 volatile `presetPlan` 字段；插件在 `loader/volatile-update` 上对每次变更**一次性（one-shot）解析**，把结果应用到 task/verify/triage 的扁平模型 + 思考强度字段（即下方各角色分组渲染的字段），结果记录写入 volatile `presetRecommendation`，在下拉框下方渲染。
 
 **作用范围（用户裁定，最高优先）**：**session agent 不在本功能范围内**——session 模型由用户随时自行调整，因此选择方案与自动推荐只写三个子 agent 角色的配置：`src/modelPresets.ts` 的 `ALLOWED_OP_PATHS` 把可写字段结构性地钉死为六个扁平子 agent 字段（三个模型字段 + 三个思考强度字段）；推荐 prompt 明令输出只允许 task/verify/triage 三个键、禁止 session 键（解析器对模型万一直出的 session 键丢弃并显式注明）；各厂商的 session 推荐仅作参考数据保留在注册表（`variant.session`），卡片上常驻「session 由用户自行管理，方案不应用此项」提示，永远不会进入任何写入。
 
@@ -205,7 +205,7 @@ goal 一经存在不再原地修改。`revise` 是唯一的改目标动词（必
 - **自动推荐（v0.18.2 起 = session agent 交办，用户裁定）**：选择 auto 时插件**不发起任何独立 LLM 调用、不新起任何子 agent**（v0.17.2 及之前的「一次一次性 LLM 调用 + 推荐所用模型配置项」已删除——另起一次调用等于把上下文重复提交一遍，时间与经济性都不合理）。现在的流程：插件探测实时目录（`probeCatalogOptions`，与智能选择同源），把推荐交办单——内嵌目录（唯一可选来源）、跨厂商通用原则（task/verify/triage 三角色可灵活配置，允许同款模型或任意档位组合；verify 不能过度自信；省成本先压 task/triage、verify 最后动且成本不是降级 verify 的理由；triage 轻量）、当前角色配置与全部厂商方案（仅作参考）——经插件注册的 `preset_recommend` 工具交给 session agent，并在卡片写入 `pending` 记录、向在线 session agent 投递一条 steer/followup 提醒。session agent 在**自己的上下文中**读取目录、给出 task/verify/triage 的答案，再次调用该工具提交；插件只负责校验（逐字命中目录；逐角色 `reasoningEffort` 经 `ctx.llm.resolveModelInfo` 校验，不支持时降为模型默认并注明）与写入。session agent 未作答时卡片保持 pending；答案不可用（未命中目录/不可解析/零选择）时降级为带原因的 `degraded` 记录并回执给 session agent 修正重交——不应用任何更改、不阻塞任何轮次。该工具在硬门禁 allowlist 下与 cybernetics 工具一同保留。
 - **选择是一次性的**：重复选择同一项不会再次触发（处理器按最后处理值守卫；跨重启持久化的值不会在启动时重放）。要重复应用某项，先切「（未选择）」再选。
 - **`/cybernetics use [方案id]`（v0.22.0；v0.25.5 起仅当前会话生效，用户裁定；v0.38 起为可重放 pin）**：不开设置卡片，把**本会话**的角色组合切换为任意预置方案。无参数时命令回执纯文本清单——全部内置方案 id + 已配置的自定义方案（`custom:<id>`）——并提示用户再次输入 `/cybernetics use <id>` 确认；带 id 时解析出的 task/verify/triage picks（模型 + 思考强度）存为**本会话 pin**（`src/sessionRoles.ts`）——**零 settings 写入**：六个全局角色字段、`presetPlan` 选择器、`presetRecommendation` 记录均不触碰。pin 同时追加为可重放的 `plugin:cybernetics/roles` 会话记录，热重载后由 projection replay 恢复，不再静默掉回全局方案；若该记录写入失败，`use` 回执会明确警告「会话记录写入失败，热重载后将回退全局方案」。合并语义刻意保持部分覆盖直觉：pin 覆盖到的角色/字段优先，未覆盖的角色/字段继续跟随折叠后的全局配置（即「我只设了 task，其他角色照旧」的 v0.25.5 文档化语义）。重复 `use <id>`（同方案或换方案）直接替换 pin；后续每一轮启动都会重新读取，包括后台 continuation 链的 N+1 轮。`/cybernetics use off` 清除覆盖、回到全局字段（status 回执带当前覆盖状态与该清除指令）。修改**全局**配置请使用设置卡片——注意卡片的全局写入受宿主 Include 写闸门缺陷影响（见设置卡片章节）；`use` 刻意不参与该路径。`use auto` 把自动推荐 brief 交给本会话 agent，`preset_recommend` 结果同样落为会话覆盖（卡片自身的 auto 全局路径不变）。
-- **编辑器侧方案选择器（v0.24.1，popupSelect）**：选择器只在你表达 `use` 意图之后出现。在 / 菜单点选 `\cybernetics` 只把编辑器文本补全为 `/cybernetics`（不弹层——继续输入 `use ...` 即可）；对裸 `/cybernetics` 回车弹出可搜索的方案选择器（11 个内置 id 与已配置的 `custom:<id>` 条目分组列出，输入即模糊过滤，当前方案高亮）；键入 `\cybernetics use` 回车则先落地纯文本清单，随后同一弹层在其上弹出。点选一项即经同一条命令通道提交 `/cybernetics use <id>`（校验/应用/回执仍以服务端为唯一权威，错误就地显示在弹层）。实现走宿主为「带可选值的命令」提供的原生机制（`commandUi.decorate` + 公开的 `popupFor`/`command/executed` 面，与官方 `/model` 选择器同一模式）；宿主无 commandUi 服务时保持 v0.22 纯文本行为，键入路径 `/cybernetics use <id>` 完全不动。说明：草稿内的参数级补全（输入 `use ` 后就地弹下拉）在宿主协议下不可实现——斜杠触发扫描遇空格即止（v0.25.0 复核：宿主 composer 不对外发射任何草稿变更事件，四个 `slash/input-*` 作用域事件均为插件→shell 的 bail 请求通道，触发源 outcome 仅 `{claim}/{text}/{insert}` 三种，均无法在回车前感知 `/cybernetics use` 草稿）。**请输入 `/cybernetics use` 后按 Enter 唤起方案选择器**（无参回车先落地纯文本清单，弹层随即在其上出现）。
+- **编辑器侧方案选择器（v0.24.1，popupSelect）**：选择器只在你表达 `use` 意图之后出现。在 / 菜单点选 `\cybernetics` 只把编辑器文本补全为 `/cybernetics`（不弹层——继续输入 `use ...` 即可）；对裸 `/cybernetics` 回车弹出可搜索的方案选择器（5 个内置 id 与已配置的 `custom:<id>` 条目分组列出，输入即模糊过滤，当前方案高亮）；键入 `\cybernetics use` 回车则先落地纯文本清单，随后同一弹层在其上弹出。点选一项即经同一条命令通道提交 `/cybernetics use <id>`（校验/应用/回执仍以服务端为唯一权威，错误就地显示在弹层）。实现走宿主为「带可选值的命令」提供的原生机制（`commandUi.decorate` + 公开的 `popupFor`/`command/executed` 面，与官方 `/model` 选择器同一模式）；宿主无 commandUi 服务时保持 v0.22 纯文本行为，键入路径 `/cybernetics use <id>` 完全不动。说明：草稿内的参数级补全（输入 `use ` 后就地弹下拉）在宿主协议下不可实现——斜杠触发扫描遇空格即止（v0.25.0 复核：宿主 composer 不对外发射任何草稿变更事件，四个 `slash/input-*` 作用域事件均为插件→shell 的 bail 请求通道，触发源 outcome 仅 `{claim}/{text}/{insert}` 三种，均无法在回车前感知 `/cybernetics use` 草稿）。**请输入 `/cybernetics use` 后按 Enter 唤起方案选择器**（无参回车先落地纯文本清单，弹层随即在其上出现）。
 
 ## 安装与使用
 
@@ -262,7 +262,7 @@ Web 编辑器「插件」页的本插件卡片上直接配置——v0.8.1 起卡
 - **硬控制门**（`hardGate`，v0.8.10 起 volatile）：卡片布尔开关——装配期从顶层 agent 摘除写/执行工具，所有变更经 goal 循环完成；保存即时生效（门禁监听热装卸），无需重启；
 - **会话级启用**（`sessionScoped`，v0.38，非 volatile）：缺省 `false` 保持全局生效；设为 `true` 时只有显式执行过 `/cybernetics on` 的会话才注入协议提示并受硬门约束，未显式开启的会话完全不受影响（即使 `hardGate` 开启），`/cybernetics off` 仍可显式关闭。在 profile 配置中维护，修改后重启宿主生效；
 - **智能选择 Agent 配置**（`smartAgentModelSelection`，v0.16 起 volatile）：卡片布尔开关——每轮启动时按任务内容从实时模型目录为 task/verify/triage 自动选模型（简单任务轻量模型、困难任务顶配）；显式配置的角色模型恒优先，选不到时保持继承并记审计；保存后下一轮 goal 生效——详见「Features → 智能选择 Agent 配置」小节的分类规则表；
-- **预置方案**（`presetPlan` / `presetRecommendation`，v0.17 起 volatile；v0.18.2 起不再有推荐请求模型字段）：卡片下拉（自动推荐 + 八家厂商方案）+ 结果记录——选择方案应用其默认变体的 task/verify/triage 模型与思考强度；「自动推荐」由 session agent 在自己的上下文中经 `preset_recommend` 工具作答（插件零独立 LLM 调用，卡片先显示 pending），作用范围仅三个子 agent 角色，session 配置永不被触碰——详见「Features → 预置方案」小节；
+- **预置方案**（`presetPlan` / `presetRecommendation`，v0.17 起 volatile；v0.18.2 起不再有推荐请求模型字段）：卡片下拉（自动推荐 + 四家厂商 Lite 方案）+ 结果记录——选择方案应用其默认变体的 task/verify/triage 模型与思考强度；「自动推荐」由 session agent 在自己的上下文中经 `preset_recommend` 工具作答（插件零独立 LLM 调用，卡片先显示 pending），作用范围仅三个子 agent 角色，session 配置永不被触碰——详见「Features → 预置方案」小节；
 - **其余门字段**（`gateMode`/`gatedTools`/`gateAllowlist`/`gateAllowlistExtra`/`gateApprovalRelay`，非 volatile）：不进入卡片，请在 profile 配置文档中维护（保存触发插件重载）。`gateMode` 无默认值：未设置 + `hardGate: true` 按 `allowlist` 运行；显式 `denylist` 会被尊重，并带有上文记录的残留风险。
 
 ### roles 高级配置（profile yaml，agent 指导）

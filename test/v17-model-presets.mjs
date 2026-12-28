@@ -88,14 +88,15 @@ import {
 const section = (label) => console.log(`\n— ${label}`)
 
 // (1) registry completeness ------------------------------------------------------
-section("(1) registry: 11 options (auto + 8 vendors + 2 built-in user presets), full data, session reference-only")
+section("(1) registry: 5 options (auto + 4 厂商 Lite presets), full data, legal efforts")
 {
-  assert.equal(PRESET_IDS.length, 11, 'dropdown ids: auto + 8 vendors + 2 built-in user presets')
+  assert.equal(PRESET_IDS.length, 5, 'dropdown ids: auto + 4 厂商 Lite presets')
+  assert.deepEqual([...PRESET_IDS], ['auto', 'builtin-zhipu-lite', 'builtin-deepseek-lite', 'builtin-minimax-lite', 'builtin-kimi-lite'], 'exact PRESET_IDS order')
   assert.equal(PRESET_IDS[0], PRESET_AUTO_ID, 'auto first')
   const ids = PRESET_IDS.slice(1)
   assert.deepEqual([...new Set(ids)].sort(), [...ids].sort(), 'vendor ids unique')
   const vendors = allVendorPresets()
-  assert.equal(vendors.length, 10, '10 entries (8 vendors + 2 built-in user presets)')
+  assert.equal(vendors.length, 4, '4 vendor entries (4 厂商 Lite presets)')
   assert.deepEqual(vendors.map((v) => v.id), ids, 'registry order mirrors the dropdown ids')
   assert.equal(presetById('auto'), undefined, 'auto is not a vendor entry')
   const ROLE_KEYS = new Set(['task', 'verify', 'triage'])
@@ -104,9 +105,7 @@ section("(1) registry: 11 options (auto + 8 vendors + 2 built-in user presets), 
     assert.ok(vendor.label.length > 0, `${vendor.id}: label`)
     assert.ok(vendor.description?.length > 0, `${vendor.id}: description (scope note)`)
     assert.ok(Array.isArray(vendor.variants) && vendor.variants.length >= 1, `${vendor.id}: at least one variant`)
-    // Multi-variant vendors from the brief: Claude 常规/高要求, DeepSeek 仅本家/verify外置,
-    // Kimi 长期/最高验收, Qwen A/B/C.
-    const expectedVariants = { openai: 1, claude: 2, gemini: 1, deepseek: 2, kimi: 2, qwen: 3, minimax: 1, glm: 2, 'builtin-glm-light': 1, 'builtin-deepseek-fast': 1 }
+    const expectedVariants = { 'builtin-zhipu-lite': 1, 'builtin-deepseek-lite': 1, 'builtin-minimax-lite': 1, 'builtin-kimi-lite': 1 }
     assert.equal(vendor.variants.length, expectedVariants[vendor.id], `${vendor.id}: variant count matches the brief`)
     // roles mirrors the DEFAULT variant (first) for old readers.
     assert.equal(vendor.roles, vendor.variants[0].roles, `${vendor.id}: roles === default variant roles (mirror invariant)`)
@@ -135,55 +134,70 @@ section("(1) registry: 11 options (auto + 8 vendors + 2 built-in user presets), 
       v.rationale?.length > 0 || Object.values(v.roles).some((spec) => spec?.rationale?.length > 0))
     assert.ok(hasRationale, `${vendor.id}: rationale data present`)
   }
-  // Spot-check brief-critical data points.
-  assert.equal(presetById('qwen').variants.length, 3, 'Qwen A/B/C')
-  assert.match(presetById('qwen').note, /Flash/, 'Qwen note carries the Flash-tier warning')
-  assert.match(presetById('kimi').note, /退役/, 'Kimi note carries the K2 retirement warning')
-  assert.match(presetById('kimi').note, /kimi-k3\.1-pro.*不存在|不存在.*就近替换/, 'Kimi note discloses the nearest-substitution')
-  assert.match(presetById('deepseek').note, /成本不应成为降级 verify/, 'DeepSeek note carries the verify-cost principle')
-  assert.equal(presetById('minimax').roles.task.reasoningEffort, 'high', 'Minimax task effort high')
-  assert.equal(presetById('minimax').roles.triage.reasoningEffort, 'low', 'Minimax triage effort low')
-  assert.equal(presetById('glm').roles.task.model, 'glm-5.3-flash', 'GLM task model flash')
-  assert.equal(presetById('glm').roles.task.reasoningEffort, 'high', 'GLM task effort high')
-  assert.equal(presetById('glm').roles.task.provider, 'zai-coding-cn', 'GLM provider zai-coding-cn')
-  assert.equal(presetById('glm').roles.triage.reasoningEffort, 'low', 'GLM triage effort low')
-  assert.equal(presetById('glm').roles.verify.model, 'glm-5.3', 'GLM verify model glm-5.3')
-  assert.equal(presetById('glm').roles.verify.reasoningEffort, 'max', 'GLM verify effort max')
-  assert.equal(presetById('glm').variants[1].roles.task.model, 'glm-5.3', 'GLM heavy variant task model glm-5.3')
-  assert.match(presetById('glm').note, /按需/, 'GLM note carries the on-demand named-roles note')
-  assert.equal(presetById('openai').roles.verify.model, 'gpt-6.1-sol', 'OpenAI verify model')
-  assert.equal(presetById('claude').variants[1].roles.verify.model, 'claude-fable-5-1', 'Claude demanding variant verify')
-  assert.match(presetById('gemini').roles.verify.model, /latest/, 'Gemini resolves family+latest (no pinned old version)')
-  // v0.19.1 naming audit: catalog-covered families are verbatim catalog hits;
-  // off-catalog vendors carry officially confirmed API ids + the deployment note.
-  assert.equal(presetById('deepseek').roles.task.provider, 'deepseek-official', 'DeepSeek provider deepseek-official')
-  assert.equal(presetById('deepseek').roles.task.model, 'deepseek-v4-pro', 'DeepSeek task model deepseek-v4-pro')
-  assert.equal(presetById('deepseek').roles.triage.model, 'deepseek-flash', 'DeepSeek triage model deepseek-flash')
-  assert.equal(presetById('kimi').roles.task.provider, 'kimi', 'Kimi provider kimi')
-  assert.equal(presetById('kimi').roles.task.model, 'kimi-for-coding-highspeed', 'Kimi high-speed execution → kimi-for-coding-highspeed')
-  assert.equal(presetById('kimi').roles.verify.model, 'k3', 'Kimi previous-gen verify stays k3')
-  assert.equal(presetById('kimi').variants[1].roles.verify.model, 'k3-256k', 'Kimi max-acceptance verify → k3-256k (nearest substitution)')
-  // v0.25.7: the institutional volcano-coding-plan preset was removed from
-  // the registry — no built-in may expose it, not even as a placeholder.
-  assert.equal(presetById('volcano-coding-plan'), undefined, 'removed institutional preset: not in the registry')
-  assert.ok(!PRESET_IDS.includes('volcano-coding-plan'), 'removed institutional preset: not in PRESET_IDS')
-  assert.ok(!allVendorPresets().some((p) => p.provider === 'bza-plan' || JSON.stringify(p).includes('doubao')), 'no registry entry carries the institutional bza-plan/doubao combination')
-  assert.equal(presetById('claude').roles.task.model, 'claude-sonnet-5-5', 'Claude task model claude-sonnet-5-5')
-  assert.equal(presetById('claude').roles.verify.model, 'claude-opus-5-5', 'Claude verify model claude-opus-5-5')
-  assert.equal(presetById('claude').roles.triage.model, 'claude-haiku-5-5', 'Claude triage model claude-haiku-5-5')
-  assert.equal(presetById('qwen').roles.task.model, 'qwen3.7-plus', 'Qwen task model qwen3.7-plus')
-  assert.equal(presetById('qwen').roles.verify.model, 'qwen3.8-max', 'Qwen verify model qwen3.8-max')
-  assert.equal(presetById('qwen').roles.triage.model, 'qwen3.8-flash', 'Qwen triage model qwen3.8-flash')
-  assert.equal(presetById('minimax').roles.task.model, 'MiniMax-M3.1-Flash', 'Minimax task model (official API id)')
-  assert.equal(presetById('minimax').roles.verify.model, 'MiniMax-M3', 'Minimax verify model (official API id)')
-  assert.equal(presetById('deepseek').variants[1].roles.verify.model, 'claude-opus-5-5', 'DeepSeek external-verify uses the official Claude API id')
-  for (const id of ['openai', 'claude', 'gemini', 'qwen', 'minimax']) {
-    assert.match(presetById(id).note ?? '', /需部署侧具备对应 provider/, `${id}: off-catalog deployment note present`)
+  // Exact 4 厂商 Lite combinations (model + effort per role) + legal effort catalog check.
+  const EXPECTED_LITE = {
+    'builtin-zhipu-lite': {
+      label: '智谱 Lite',
+      task: ['zai-coding-cn', 'glm-5.3-flash', 'high'],
+      verify: ['zai-coding-cn', 'glm-5.3', 'high'],
+      triage: ['zai-coding-cn', 'glm-5.3-flash', 'off'],
+    },
+    'builtin-deepseek-lite': {
+      label: 'DeepSeek Lite',
+      task: ['deepseek-official', 'deepseek-flash', 'high'],
+      verify: ['deepseek-official', 'deepseek-flash', 'high'],
+      triage: ['deepseek-official', 'deepseek-flash', 'low'],
+    },
+    'builtin-minimax-lite': {
+      label: 'MiniMax Lite',
+      task: ['minimax-cn', 'MiniMax-M3.1-Flash', 'high'],
+      verify: ['minimax-cn', 'DeepSeek-Flash', 'high'],
+      triage: ['minimax-cn', 'MiniMax-M3.1-Flash', 'low'],
+    },
+    'builtin-kimi-lite': {
+      label: 'Kimi Lite',
+      task: ['kimi', 'k3.2-flash', 'high'],
+      verify: ['kimi', 'k3.2-flash', 'high'],
+      triage: ['kimi', 'k3.2-flash', 'low'],
+    },
   }
-  assert.ok(presetVariant(presetById('qwen')), 'presetVariant resolves the default')
+  const LEGAL_EFFORTS = {
+    'zai-coding-cn/glm-5.3': ['off', 'minimal', 'low', 'medium', 'high', 'max'],
+    'zai-coding-cn/glm-5.3-flash': ['off', 'minimal', 'low', 'medium', 'high', 'max'],
+    'deepseek-official/deepseek-flash': ['off', 'low', 'high', 'max'],
+    'minimax-cn/MiniMax-M3.1-Flash': ['off', 'minimal', 'low', 'medium', 'high', 'max'],
+    'minimax-cn/DeepSeek-Flash': ['off', 'minimal', 'low', 'medium', 'high', 'max'],
+    'kimi/k3.2-flash': ['off', 'low', 'high', 'max'],
+  }
+  assert.deepEqual(Object.keys(EXPECTED_LITE), [...PRESET_IDS.slice(1)], 'EXPECTED_LITE covers every non-auto preset id')
+  for (const [pid, spec] of Object.entries(EXPECTED_LITE)) {
+    const preset = presetById(pid)
+    assert.equal(preset.label, spec.label, `${pid}: label`)
+    assert.equal(presetChoiceLabel(pid), spec.label, `${pid}: choice label`)
+    for (const roleKey of ['task', 'verify', 'triage']) {
+      const [provider, model, effort] = spec[roleKey]
+      const got = preset.roles[roleKey]
+      assert.deepEqual([got.provider, got.model, got.reasoningEffort], [provider, model, effort], `${pid}/${roleKey}: exact model + effort`)
+      assert.ok(LEGAL_EFFORTS[`${provider}/${model}`]?.includes(effort), `${pid}/${roleKey}: effort ${effort} legal for ${provider}/${model}`)
+    }
+  }
+  // Removed built-ins (old vendors + superseded builtin copies + institutional plan) are absent.
+  for (const removed of ['openai', 'claude', 'gemini', 'deepseek', 'kimi', 'qwen', 'minimax', 'glm', 'builtin-glm-light', 'builtin-deepseek-fast', 'volcano-coding-plan']) {
+    assert.equal(presetById(removed), undefined, `removed preset ${removed}: not in the registry`)
+    assert.ok(!PRESET_IDS.includes(removed), `removed preset ${removed}: not in PRESET_IDS`)
+  }
+  assert.ok(!allVendorPresets().some((p) => p.provider === 'bza-plan' || JSON.stringify(p).includes('doubao')), 'no registry entry carries the institutional bza-plan/doubao combination')
+  for (const p of allVendorPresets()) {
+    for (const v of p.variants) {
+      for (const spec of Object.values(v.roles)) {
+        assert.notEqual(spec.model, 'glm-5.4', `${p.id}: no glm-5.4 flagship role model`)
+        assert.ok(!['zgcai-hub', 'ihainan-swe', 'bza-plan', 'openai', 'anthropic', 'google', 'qwen'].includes(spec.provider), `${p.id}: provider ${spec.provider} not in institutional/forbidden list`)
+      }
+    }
+  }
+  assert.ok(presetVariant(presetById('builtin-zhipu-lite')), 'presetVariant resolves the default')
   assert.equal(presetChoiceLabel(PRESET_AUTO_ID), '根据现有配置自动推荐', 'auto label')
-  assert.equal(presetChoiceLabel('glm'), 'GLM', 'vendor label')
-  console.log('✓ v17 (1) registry complete: 8 READY vendors, variants/efforts/notes/rationale filled, session reference-only')
+  console.log('✓ v17 (1) registry complete: 4 READY 厂商 Lite presets, exact roles/efforts verified against legal catalog, session out of scope')
 }
 
 // (2) recommendation brief --------------------------------------------------------
@@ -231,8 +245,17 @@ section('(2) brief: session exclusion + principles + effort contract + two-hop p
   // Vendor reference blocks: variants + session markers; every vendor named.
   const withPresets = buildRecommendationPrompt({ options, currentOverrides: {} })
   for (const vendor of allVendorPresets()) assert.ok(withPresets.user.includes(`### ${vendor.label}`), `vendor block includes ${vendor.label}`)
-  assert.ok(withPresets.user.includes('变体「高要求」'), 'variant labeled in the vendor block')
-  assert.ok(withPresets.user.includes('session 参考（不在推荐范围，勿输出）'), 'vendor session suggestion labeled out of scope')
+  assert.ok(withPresets.user.includes('变体「标准组合」'), 'variant labeled in the vendor block')
+  const sessionRefPrompt = buildRecommendationPrompt({
+    options,
+    currentOverrides: {},
+    presets: [{
+      id: 'builtin-zhipu-lite', label: '测试方案', description: 'ref test', status: 'ready',
+      roles: {}, variants: [{ id: 'v1', label: 'V1', roles: {}, session: { provider: 'p-a', model: 'ref-only-model' } }],
+    }],
+  })
+  assert.ok(sessionRefPrompt.user.includes('session 参考（不在推荐范围，勿输出）'), 'vendor session suggestion labeled out of scope when a variant carries one')
+  assert.ok(!withPresets.user.includes('ref-only-model'), 'none of the 4 Lite presets carries a session reference model')
   assert.ok(withPresets.user.includes('非可选来源'), 'vendor presets framed as reference, not selectable')
   // The two-hop protocol: the session agent answers by calling the tool AGAIN
   // with its recommendation JSON — no independent LLM call is ever implied.
@@ -416,26 +439,31 @@ section('(6) vendorPresetApplyOps: default/explicit/unknown variant, efforts, se
     }
   }
   const findOp = (ops, path) => ops.find((op) => op.path[0] === path)
-  // Explicit variantId: Qwen 'c' (task flash, verify plus, triage flash).
-  const qwenC = vendorPresetApplyOps(presetById('qwen'), 'c')
-  assert.equal(qwenC.variant.label, 'C（轻量）', 'qwen variant c resolved')
-  assert.equal(findOp(qwenC.ops, 'taskAgentModel').value, 'qwen/qwen3.8-flash', 'qwen-c task flash')
-  assert.equal(findOp(qwenC.ops, 'verifyAgentModel').value, 'qwen/qwen3.7-plus', 'qwen-c verify plus (never flash)')
-  assert.equal(findOp(qwenC.ops, 'triageAgentModel').value, 'qwen/qwen3.8-flash', 'qwen-c triage flash')
-  // Unknown variantId falls back to the default variant.
-  const qwenFallback = vendorPresetApplyOps(presetById('qwen'), 'no-such-variant')
-  assert.equal(qwenFallback.variant.id, presetById('qwen').variants[0].id, 'unknown variant id → default variant')
-  // Claude demanding variant: task claude-opus-5-5, verify claude-fable-5-1.
-  const claudeD = vendorPresetApplyOps(presetById('claude'), 'demanding')
-  assert.equal(findOp(claudeD.ops, 'taskAgentModel').value, 'anthropic/claude-opus-5-5', 'claude demanding task claude-opus-5-5')
-  assert.equal(findOp(claudeD.ops, 'verifyAgentModel').value, 'anthropic/claude-fable-5-1', 'claude demanding verify claude-fable-5-1')
-  // DeepSeek in-house: verify carries the thinking effort token.
-  const deepseekIn = vendorPresetApplyOps(presetById('deepseek'), 'in-house')
-  const verifyEffortOp = findOp(deepseekIn.ops, 'verifyAgentReasoningEffort')
-  assert.equal(verifyEffortOp.op, 'set', 'deepseek verify effort pinned')
-  assert.equal(verifyEffortOp.value, 'thinking', 'deepseek verify effort = thinking')
-  // Placeholder stance retained by the type (no placeholder entries remain, but the shape is pinned).
-  assert.deepEqual(vendorPresetApplyOps({ ...presetById('kimi'), status: 'placeholder' }), { ready: false, ops: [] }, 'placeholder → nothing applied')
+  // Lite default variant ops + explicit/unknown variant resolution + placeholder stance.
+  const zhipuDefault = vendorPresetApplyOps(presetById('builtin-zhipu-lite'))
+  assert.deepEqual(zhipuDefault.ops, [
+    { op: 'set', path: ['taskAgentModel'], value: 'zai-coding-cn/glm-5.3-flash' },
+    { op: 'set', path: ['taskAgentReasoningEffort'], value: 'high' },
+    { op: 'set', path: ['verifyAgentModel'], value: 'zai-coding-cn/glm-5.3' },
+    { op: 'set', path: ['verifyAgentReasoningEffort'], value: 'high' },
+    { op: 'set', path: ['triageAgentModel'], value: 'zai-coding-cn/glm-5.3-flash' },
+    { op: 'set', path: ['triageAgentReasoningEffort'], value: 'off' },
+  ], 'zhipu lite default ops: explicit high/high/off efforts all pinned')
+  const zhipuFallback = vendorPresetApplyOps(presetById('builtin-zhipu-lite'), 'no-such-variant')
+  assert.equal(zhipuFallback.variant.id, presetById('builtin-zhipu-lite').variants[0].id, 'unknown variant id → default variant')
+  assert.deepEqual(vendorPresetApplyOps(presetById('builtin-zhipu-lite'), 'standard').ops, zhipuDefault.ops, 'explicit default variant id resolves')
+  const deepseekBase = presetById('builtin-deepseek-lite')
+  const multi = {
+    ...deepseekBase,
+    variants: [
+      ...deepseekBase.variants,
+      { id: 'triage-off', label: '分拣关思考', roles: { ...deepseekBase.roles, triage: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'off' } } },
+    ],
+  }
+  const multiAlt = vendorPresetApplyOps(multi, 'triage-off')
+  assert.equal(multiAlt.variant.label, '分拣关思考', 'non-default variant id resolved')
+  assert.equal(findOp(multiAlt.ops, 'triageAgentReasoningEffort').value, 'off', 'non-default variant triage effort applied')
+  assert.deepEqual(vendorPresetApplyOps({ ...presetById('builtin-kimi-lite'), status: 'placeholder' }), { ready: false, ops: [] }, 'placeholder → nothing applied')
   console.log('✓ v17 (6) every vendor applies its default variant within the six fields; session data never reaches ops')
 }
 
@@ -547,7 +575,7 @@ section('(8) apply(): one-shot presetPlan resolve, record enrichment, session sc
     // Vendor preset: default variant ops + enriched record via the settings service.
     const planRef = ref('')
     const host = await mkCtx({ llm: catalogLlm, config: { presetPlan: planRef } })
-    planRef.value = 'qwen'
+    planRef.value = 'builtin-zhipu-lite'
     await host.fire()
     assert.equal(host.mutates.length, 1, 'one settings mutate per selection')
     const { ns, ops } = host.mutates[0]
@@ -556,19 +584,21 @@ section('(8) apply(): one-shot presetPlan resolve, record enrichment, session sc
     const effortOps = ops.filter((op) => op.path[0].endsWith('ReasoningEffort'))
     const recordOp = ops.find((op) => op.path[0] === 'presetRecommendation')
     assert.ok(recordOp, 'outcome record written to the card')
-    assert.deepEqual(modelOps.map((op) => op.value).sort(), ['qwen/qwen3.7-plus', 'qwen/qwen3.8-flash', 'qwen/qwen3.8-max'], 'qwen default variant A applied (max/plus/flash)')
-    assert.equal(effortOps.every((op) => op.op === 'unset'), true, 'qwen roles carry no effort tokens → unset ops clear stale efforts')
+    assert.deepEqual(modelOps.map((op) => op.value).sort(), ['zai-coding-cn/glm-5.3', 'zai-coding-cn/glm-5.3-flash', 'zai-coding-cn/glm-5.3-flash'], 'zhipu lite default variant applied (glm-5.3 verify + flash task/triage)')
+    assert.equal(effortOps.every((op) => op.op === 'set'), true, 'zhipu lite roles all carry effort tokens → set ops')
     for (const op of ops) {
       if (op.path[0] !== 'presetRecommendation') assert.ok(ALLOWED_OP_PATHS.has(op.path[0]), `handler op within the six fields: ${op.path[0]}`)
     }
     const record = parseRecommendationRecord(recordOp.value)
     assert.equal(record.status, 'ok', 'record ok')
-    assert.equal(record.preset, 'qwen', 'record names the preset')
+    assert.equal(record.preset, 'builtin-zhipu-lite', 'record names the preset')
+    assert.equal(record.label, '智谱 Lite', 'record label = 智谱 Lite')
     assert.ok(record.variant, 'record discloses the applied variant')
-    assert.deepEqual(record.picks, { task: 'qwen/qwen3.7-plus', verify: 'qwen/qwen3.8-max', triage: 'qwen/qwen3.8-flash' }, 'record picks = default variant routes')
+    assert.deepEqual(record.picks, { task: 'zai-coding-cn/glm-5.3-flash', verify: 'zai-coding-cn/glm-5.3', triage: 'zai-coding-cn/glm-5.3-flash' }, 'record picks = default variant routes')
+    assert.deepEqual(record.efforts, { task: 'high', verify: 'high', triage: 'off' }, 'record efforts = default variant efforts')
     assert.ok(record.notes.some((n) => /session 由用户自行管理/.test(n)), 'record carries the session-scope note')
-    assert.ok(record.notes.some((n) => /session 参考（未应用）/.test(n)), 'record shows the vendor session suggestion as NOT applied')
-    assert.ok(record.otherVariants.includes('B（高要求）'), 'record lists remaining variants')
+    assert.ok(record.notes.some((n) => /wire|非思考档/.test(n)), 'record carries the Lite preset note')
+    assert.ok(record.otherVariants === undefined || record.otherVariants.length === 0, 'single-variant Lite preset lists no remaining variants')
     // Re-firing the SAME value is a no-op (one-shot guard).
     await host.fire()
     assert.equal(host.mutates.length, 1, 'same value → no re-apply')
@@ -632,25 +662,25 @@ section('(8) apply(): one-shot presetPlan resolve, record enrichment, session sc
   }
   {
     // Seeded value (persisted across restart) is NOT re-applied at apply() time.
-    const planRef6 = ref('claude')
+    const planRef6 = ref('builtin-deepseek-lite')
     const host6 = await mkCtx({ llm: catalogLlm, config: { presetPlan: planRef6 } })
     await host6.fire()
     assert.equal(host6.mutates.length, 0, 'the seeded presetPlan is not re-applied at boot')
   }
   {
     // Clearing ('') writes nothing; the applied values persist in the flat fields.
-    const planRef7 = ref('qwen')
+    const planRef7 = ref('builtin-deepseek-lite')
     const host7 = await mkCtx({ llm: catalogLlm, config: { presetPlan: planRef7 } })
-    await host7.fire() // seed read: 'qwen' is lastHandled, no write
+    await host7.fire() // seed read: 'builtin-deepseek-lite' is lastHandled, no write
     assert.equal(host7.mutates.length, 0, 'seeded vendor id not re-applied')
     planRef7.value = ''
     await host7.fire()
     assert.equal(host7.mutates.length, 0, 'clearing writes nothing')
-    planRef7.value = 'minimax'
+    planRef7.value = 'builtin-minimax-lite'
     await host7.fire()
     assert.equal(host7.mutates.length, 1, 'a NEW selection after clearing fires once')
     const record7 = parseRecommendationRecord(host7.mutates[0].ops.find((op) => op.path[0] === 'presetRecommendation').value)
-    assert.equal(record7.preset, 'minimax', 'the new selection resolved')
+    assert.equal(record7.preset, 'builtin-minimax-lite', 'the new selection resolved')
   }
   console.log('✓ v17 (8) handler: one-shot resolve, enriched record, pending auto handoff (zero LLM calls), degraded path, unknown/seeded/cleared guards')
 }
@@ -704,20 +734,20 @@ section('(10) hmr escape: mutate runs outside the enclosing HMR transaction (v0.
     // even though the handler runs inside an active transaction.
     const planRef = ref10('')
     const host = await mkCtxWithHmr({ config: { presetPlan: planRef }, hmr: { executing: als } })
-    planRef.value = 'qwen'
+    planRef.value = 'builtin-zhipu-lite'
     const mutates = await host.fireInTransaction()
     assert.equal(mutates.length, 1, 'escape path: the write landed despite the active transaction store')
     assert.equal(host.mutateContexts.length, 1, 'exactly one mutate through the settings service')
     assert.equal(host.mutateContexts[0], undefined, 'the mutate ran with the transaction store CLEARED (als.exit escape)')
     const ops = mutates[0].ops
     assert.ok(ops.find((op) => op.path[0] === 'presetRecommendation'), 'outcome record written through the escaped mutate')
-    assert.ok(ops.some((op) => op.path[0] === 'verifyAgentModel' && op.value === 'qwen/qwen3.8-max'), 'vendor model ops applied via the escape path')
+    assert.ok(ops.some((op) => op.path[0] === 'verifyAgentModel' && op.value === 'zai-coding-cn/glm-5.3'), 'vendor model ops applied via the escape path')
   }
   {
     // A throwing exit falls back to the plain call — the write is still attempted.
     const planRef = ref10('')
     const hostThrow = await mkCtxWithHmr({ config: { presetPlan: planRef }, hmr: { executing: { exit: () => { throw new Error('exit exploded') } } } })
-    planRef.value = 'kimi'
+    planRef.value = 'builtin-kimi-lite'
     const mutates = await hostThrow.fireInTransaction()
     assert.equal(mutates.length, 1, 'exit throw → plain-call fallback still writes')
   }
@@ -725,7 +755,7 @@ section('(10) hmr escape: mutate runs outside the enclosing HMR transaction (v0.
     // hmr present WITHOUT a usable executing.exit (composition drift) → plain path.
     const planRef = ref10('')
     const hostBare = await mkCtxWithHmr({ config: { presetPlan: planRef }, hmr: { executing: {} } })
-    planRef.value = 'gemini'
+    planRef.value = 'builtin-minimax-lite'
     const mutates = await hostBare.fireInTransaction()
     assert.equal(mutates.length, 1, 'no exit face → v0.17.1 plain mutate preserved')
   }
@@ -879,7 +909,7 @@ section('(9) preset_recommend tool: hop 1 brief / hop 2 apply / rejection / gate
 }
 
 // (12) settings card -------------------------------------------------------------------
-section("(12) settings card: 11-option select, session callout, record rendering (incl. pending), write path")
+section("(12) settings card: 5-option select, session callout, record rendering (incl. pending), write path")
 {
   const client = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
   // v0.18.2 acceptance criterion (1)+(2): the removed input row is gone from
@@ -917,9 +947,8 @@ section("(12) settings card: 11-option select, session callout, record rendering
   // Locale completeness (zh is the key-set source of truth; en must mirror).
   for (const key of [
     'settings.presetPlan', 'settings.presetPlanHint', 'settings.presetNone',
-    'settings.preset.optAuto', 'settings.preset.optOpenai', 'settings.preset.optClaude', 'settings.preset.optGemini',
-    'settings.preset.optDeepseek', 'settings.preset.optKimi', 'settings.preset.optQwen',
-    'settings.preset.optMinimax', 'settings.preset.optGlm',
+    'settings.preset.optAuto', 'settings.preset.optBuiltinZhipuLite', 'settings.preset.optBuiltinDeepseekLite',
+    'settings.preset.optBuiltinMinimaxLite', 'settings.preset.optBuiltinKimiLite',
     'settings.preset.sessionScope', 'settings.preset.applied', 'settings.preset.effortSuffix', 'settings.preset.effortDefaultSuffix',
     'settings.preset.variant', 'settings.preset.otherVariants', 'settings.preset.notes',
     'settings.preset.appliedInvalid', 'settings.preset.placeholder', 'settings.preset.degraded', 'settings.preset.pending',
@@ -936,7 +965,7 @@ section("(12) settings card: 11-option select, session callout, record rendering
   // v0.18.2: both hints describe the session-agent handoff (no independent AI call).
   assert.match(dicts.zh['settings.presetPlanHint'], /不发起任何独立 LLM 调用|不新起子 agent/, 'zh hint states the zero-LLM-call handoff')
   assert.match(dicts.en['settings.presetPlanHint'], /no independent LLM call/i, 'en hint states the zero-LLM-call handoff')
-  // The 10 dropdown ids mirror the server registry, in order.
+  // The dropdown ids mirror the server registry, in order.
   const choices = client.match(/PRESET_CHOICES = \[([\s\S]*?)\];/)?.[1] ?? ''
   const choiceIds = [...choices.matchAll(/id: '([^']+)'/g)].map((m) => m[1])
   assert.deepEqual(choiceIds, [...PRESET_IDS], 'client PRESET_CHOICES ids mirror the server registry order')
@@ -975,10 +1004,10 @@ section("(12) settings card: 11-option select, session callout, record rendering
   // v0.19 + built-in user presets: (none) + 11 built-ins + the custom-divider
   // (no custom presets in this snapshot yet) — custom entries would render
   // after the divider.
-  assert.equal(options.length, 13, "(none) + 11 built-ins + divider")
+  assert.equal(options.length, 7, "(none) + 5 built-ins + divider")
   assert.equal(options[0].props.value, '', 'leading (none) option')
-  assert.deepEqual(options.slice(1, 12).map((o) => o.props.value), [...PRESET_IDS], 'the 11 built-in options in registry order')
-  const divider = options[12]
+  assert.deepEqual(options.slice(1, 6).map((o) => o.props.value), [...PRESET_IDS], 'the 5 built-in options in registry order')
+  const divider = options[6]
   assert.equal(divider.props.disabled, true, 'custom divider option is disabled (separator only)')
   assert.equal(divider.props.children, t('settings.preset.customDivider'), 'divider label renders')
   assert.equal(options[1].props.children, t('settings.preset.optAuto'), 'first scheme option = auto-recommend')
@@ -1015,8 +1044,8 @@ section("(12) settings card: 11-option select, session callout, record rendering
   assert.ok(pendingText, 'pending record renders the handoff note')
   assert.ok(pendingText.includes('preset_recommend'), 'pending note names the preset_recommend tool')
   // Selecting a vendor writes the volatile presetPlan field (server resolves).
-  await presetSelect.props.onChange({ target: { value: 'deepseek' } })
-  assert.deepEqual(writes, [['presetPlan', 'deepseek']], 'selection writes the volatile presetPlan field')
+  await presetSelect.props.onChange({ target: { value: 'builtin-deepseek-lite' } })
+  assert.deepEqual(writes, [['presetPlan', 'builtin-deepseek-lite']], 'selection writes the volatile presetPlan field')
   await presetSelect.props.onChange({ target: { value: '' } })
   assert.deepEqual(writes.at(-1), ['presetPlan', 'UNSET'], 'blanking writes the unset op')
 
@@ -1094,7 +1123,7 @@ section("(12) settings card: 11-option select, session callout, record rendering
   globalThis.window.prompt = realPrompt
   globalThis.window.confirm = realConfirm
   globalThis.window.alert = realAlert
-  console.log('✓ v17 (12) card: 11 options + (none), session callout, enriched + pending records, volatile write path, no input row')
+  console.log('✓ v17 (12) card: 5 built-in options + (none), session callout, enriched + pending records, volatile write path, no input row')
 }
 
 // (13) v0.19 custom presets (自定义方案) ----------------------------------------------
@@ -1106,7 +1135,7 @@ section('(13) custom presets: capture/parse/serialize, apply ops via the vendor 
   } = await import('../src/modelPresets.ts')
   // Selector prefix helpers.
   assert.ok(isCustomPresetId('custom:u1'), 'custom: prefix recognized')
-  assert.ok(!isCustomPresetId('qwen'), 'vendor ids are not custom')
+  assert.ok(!isCustomPresetId('builtin-deepseek-lite'), 'vendor ids are not custom')
   assert.ok(!isCustomPresetId(''), 'empty is not custom')
   assert.equal(customPresetEntryId('custom:u1'), 'u1', 'entry id stripped')
   // captureCustomRoles: provider/model split, blank fields dropped, efforts kept.
@@ -1227,7 +1256,7 @@ section('(14) fatal-guard: a throwing ctx.root read never escapes the preset han
   process.on('unhandledRejection', onUnhandled)
   try {
     apply(ctx14, { presetPlan: planRef14 })
-    planRef14.value = 'qwen'
+    planRef14.value = 'builtin-zhipu-lite'
     // The listener itself must not throw synchronously (that is what killed the host).
     assert.doesNotThrow(() => {
       for (const fn of listeners14['loader/volatile-update'] ?? []) fn()
@@ -1240,7 +1269,7 @@ section('(14) fatal-guard: a throwing ctx.root read never escapes the preset han
   assert.equal(mutates14.length, 1, 'the entry-scoped settings service still served the write')
   const record14 = parseRecommendationRecord(mutates14[0].ops.find((op) => op.path[0] === 'presetRecommendation').value)
   assert.equal(record14.status, 'ok', 'the preset applied normally with the root scope unreachable')
-  assert.ok(mutates14[0].ops.some((op) => op.path[0] === 'verifyAgentModel' && op.value === 'qwen/qwen3.8-max'), 'model ops landed via the entry scope')
+  assert.ok(mutates14[0].ops.some((op) => op.path[0] === 'verifyAgentModel' && op.value === 'zai-coding-cn/glm-5.3'), 'model ops landed via the entry scope')
   console.log('✓ v17 (14) fatal-guard: throwing ctx.root read is contained — preset applies via the entry scope, zero unhandled rejections')
 }
 

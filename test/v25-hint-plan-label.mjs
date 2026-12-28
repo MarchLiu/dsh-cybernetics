@@ -68,8 +68,8 @@ function t(key, params) {
   assert.equal(resolvePlanName({ status: 'ready', value: { presetPlan: '' } }, t), UNNAMED, 'unset plan (empty selector)')
 
   // Built-in vendor preset id → localized label.
-  assert.equal(resolvePlanName({ status: 'ready', value: { presetPlan: 'glm' } }, t), t('settings.preset.optGlm'), 'builtin glm label')
-  assert.equal(resolvePlanName({ status: 'ready', value: { presetPlan: 'builtin-deepseek-fast' } }, t), t('settings.preset.optBuiltinDeepseekFast'), 'builtin fast label')
+  assert.equal(resolvePlanName({ status: 'ready', value: { presetPlan: 'builtin-zhipu-lite' } }, t), t('settings.preset.optBuiltinZhipuLite'), 'builtin zhipu lite label')
+  assert.equal(resolvePlanName({ status: 'ready', value: { presetPlan: 'builtin-deepseek-lite' } }, t), t('settings.preset.optBuiltinDeepseekLite'), 'builtin deepseek lite label')
 
   // Custom preset → saved display name.
   const customs = JSON.stringify([{ id: 'p1', name: ' 我的方案 ' }, { id: 'p2', name: '备选' }])

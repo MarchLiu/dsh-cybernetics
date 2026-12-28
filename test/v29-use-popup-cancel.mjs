@@ -153,7 +153,7 @@ function makeHost({ commandUi: customCommandUi } = {}) {
   assert.equal(snapshot(ctl).open, true, '(1) deferred receipt open publishes open state')
   await settleMicrotask()
   assert.equal(snapshot(ctl).status, 'ready', '(1) options ready')
-  assert.equal(snapshot(ctl).options.length, 11, '(1) built-in rows')
+  assert.equal(snapshot(ctl).options.length, 5, '(1) built-in rows')
 
   // user cancels via Escape (the host dismiss path)
   ctl.dismiss({ focusComposer: true })
@@ -169,7 +169,7 @@ function makeHost({ commandUi: customCommandUi } = {}) {
   assert.equal(s2.status, 'ready', '(1) reopen fetches options again')
   await ctl.select(3)
   await settleMicrotask()
-  assert.deepEqual(h.commandLog, ['/cybernetics use gemini'], '(1) selection runs /cybernetics use <id>')
+  assert.deepEqual(h.commandLog, ['/cybernetics use builtin-minimax-lite'], '(1) selection runs /cybernetics use <id>')
   assert.equal(h.consumed.length, 1, '(1) settle consumes the token segment')
   assert.equal(snapshot(ctl).open, false, '(1) settle closes the picker')
   assert.deepEqual(h.focusCalls, ['s1', 's1'], '(1) composer focus restored on cancel and settle')
@@ -194,7 +194,7 @@ function makeHost({ commandUi: customCommandUi } = {}) {
   assert.equal(s.open, true, '(2) wedged snapshot reset, picker reopens')
   assert.equal(s.command, 'cybernetics', '(2) fresh binding serves cybernetics')
   assert.equal(s.status, 'ready', '(2) fresh options fetched (wedged binding revoked, not reused)')
-  assert.ok(s.options.length === 11, '(2) fresh spec (shared popupSpec) rides the reopen')
+  assert.ok(s.options.length === 5, '(2) fresh spec (shared popupSpec) rides the reopen')
   console.log('✓ (2) wedged resident controller reset via dismiss before every picker open')
 }
 
@@ -222,7 +222,7 @@ function makeHost({ commandUi: customCommandUi } = {}) {
   const scopeFaces = []
   h.ctx.inject(['commandUi'], (scope) => { scopeFaces.push(scope) })
   const rows = await deco.ui.options({ sessionId: 's' }, new AbortController().signal)
-  assert.ok(Array.isArray(rows) && rows.length === 11, '(4) no config face → built-ins')
+  assert.ok(Array.isArray(rows) && rows.length === 5, '(4) no config face → built-ins')
   // now a snapshot that throws (monkey-patch via a fresh form binding is not
   // reachable from the fake ctx; assert the guard contract on the spec instead
   // by pointing settingsForm at a throwing face through a second apply body is
