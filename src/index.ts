@@ -1318,7 +1318,14 @@ export function apply(ctx: any, config: Partial<Config> = {}) {
       : ''
     disposeSection = ctx.systemPrompt.section({
       name: `tool:${toolName}`,
-      order: ctx.systemPrompt.getSectionOrder('TOOL_WORKFLOW'),
+      // v0.40.1: DSH 0.4.0-rc.1 removed 'TOOL_WORKFLOW' from SECTION_ORDERS —
+      // getSectionOrder returned undefined and the new section() finite-order
+      // check threw on every mount ("prompt section tool:cybernetics order
+      // must be a finite number"), so the whole plugin failed to activate
+      // (settings card showed 配置不可用). Fall back to the goal-tool slot.
+      order: ctx.systemPrompt.getSectionOrder('TOOL_WORKFLOW')
+        ?? ctx.systemPrompt.getSectionOrder('TOOL_GOAL')
+        ?? 2450,
       text: (context: any) => {
         const session = context?.agent?.session
         const override = modeOverrideOf(ctx, session)

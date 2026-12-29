@@ -4,6 +4,55 @@
 > 当下的功能与使用方式以 [README.md](../README.md) 为准；协议细节见 [protocol.md](protocol.md)。
 > 约定：`src/` 改动需宿主重载生效；`lib/client.js` 改动需重启宿主（客户端模块图在宿主启动时构建）并刷新浏览器；`workflows/round.js` 改动热生效。
 
+## v0.40.1（2026-12-29）：致命修复——宿主 0.4.0-rc.1 移除 `TOOL_WORKFLOW` 段名导致服务端激活失败；模型目录读取回归修复
+
+**症状（用户报告 + 宿主日志双证）**：Web 设置页的「Cybernetics 控制循环」卡片显示「配置不可用（设置文档未开放或插件未运行）」，只有静态描述文字，没有任何可用控件；本会话工具面里也找不到 cybernetics 工具。宿主日志 `~/.dsh/logs/dsh-web-3080.log` 里每次挂载都重复同一行：
+
+```
+dsh-cybernetics (@mars.liu/dsh-cybernetics): TypeError: prompt section "tool:cybernetics" order must be a finite number
+    at registerGuidanceSection (file:///Users/mars/jobs/dsh-cybernetics/src/index.ts:1319:39)
+    at new apply (file:///Users/mars/jobs/dsh-cybernetics/src/index.ts:1340:3)
+```
+
+**根因一（服务端，`src/index.ts`）**：guidance 段的 order 取自 `ctx.systemPrompt.getSectionOrder('TOOL_WORKFLOW')`。宿主 **0.4.0-rc.1** 的 `@deepseek-ai/dsh-system-prompt` 重新整理了 `SECTION_ORDERS` 表——`TOOL_WORKFLOW` 已不在表内（现存 `TOOL_BASH` / `TOOL_GOAL` / `TOOL_SUBAGENT` 等），`getSectionOrder` 对未知段名返回 `undefined`。而新版 `systemPrompt.section()` 强制 `Number.isFinite(section.order)` 校验，于是注册 guidance 段直接抛 TypeError，**整个插件每次挂载都激活失败**。设置 schema / config document 从不对外提供 → 设置页「配置不可用」。
+
+注意这是「过了兼容检查、死在运行期」的一类故障：`list_bundles` 里该 bundle 仍是 `enabled + installed` 且没有 incompatible error（peerDependencies 声明过宽），比被版本门槛直接拒载的更隐蔽。
+
+**修复一**：`order` 改为带回退链 —— `getSectionOrder('TOOL_WORKFLOW') ?? getSectionOrder('TOOL_GOAL') ?? 2450`。`TOOL_GOAL`（2400）是新表中语义最接近的槽位，最终数值兜底保证 finite 校验永远通过。
+
+**根因二（客户端，`lib/client.js`）——v0.39.1 修复的回归**：v0.39.1 为「模型目录下拉退化」引入的子 fiber 方案（`ctx.inject(['remote.models'], …)` → `scope.remote.models`）在本宿主上**从未生效**。运行时插桩实测：
+
+```
+{"byName":true,"assoc":"throw:cannot get property \"remote:models\" without inject","registry":true,"session":true,"assocSession":true,"attached":true}
+```
+
+即：按名直读 `ctx.get('remote:models')` ✅ 通，官方关联路径 `ctx.remote.models` ❌ 抛 `without inject`。原因是插件模块级 inject 故意不含 `remote:models`（避免在 pre-split 旧宿主上 park 整个模块），而 cordis 的服务解析 `locate()` **只对声明了该服务的 fiber 可见**；client-runner 的访问 guard 进一步把命名空间属性读取（`readService(name, true)`）与按名读取（`readService(name, false)`）区分开——前者要求 inject 声明，后者不要求。旧代码把关联路径的异常用 `try { … } catch { models = undefined }` 吞掉 → fetcher 从未绑定 → catalogStore 永远停在 `status:'idle'` → UI 走「非 ready 且非 error」分支 → **永远**显示「正在从宿主刷新模型目录…」，且 datalist 永不挂载，模型字段退化为只能手打 provider/model 的纯文本框。
+
+**修复二**：引入统一的面孔解析器 `probeCatalogFaces(scope)`，各路由独立 try/catch、任一失败不影响其余：
+- **主路径** `ctx.get('remote:models')`（按名直读，不需要 inject 声明）——本次实际生效的路由；
+- `ctx.remote.models`（官方关联路径，将来若声明该命名空间也能走）；
+- `ctx.remote.namespaces.get('models')`（api-gateway 注册表兜底）；
+- **legacy**（pre-split 宿主）：`ctx.get('remote:session')` / `ctx.remote.session`，但**只认 `.modelCatalog()`**——session 命名空间还带有其它同名但响应形状不同的方法，误绑会毒化 store。
+
+同时加固了三处被旧代码的宽 catch 连带伤害的地方：
+- **attach-once 标志**：多条路由会解析到同一个服务，每次 `load()` 都是一次真实 fetch，现在只抓取一次；
+- **失效事件总线逐段独立保护**：`ctx.remote.$on(...)` 在非 `interactions=answer` 模式下会抛（"forwarded events require interactions=answer"），旧代码被外层 catch 吞掉后**整个 store 被丢弃**；现在任何一步失败都不再连累 store；
+- **有界探测循环**（500ms × 120 = 60s）：客户端是异步挂载宿主 Remote contribution 的，命名空间可能晚于插件 apply 出现；子 fiber 保留但改走同一解析器且回调绝不抛（抛出会中止子 fiber 并丢掉面孔）。
+
+**60s 内仍无任何面孔 → store 显式进入 error 状态**，卡片显示「模型目录不可用（…）」而不是永远假转圈；卡片的聚焦重试会先重新探测宿主命名空间，「点开模型输入框可重试」现在真的能重试。
+
+**兼容性**：**没有**把 `remote:models` 加进模块级 inject → 旧宿主上模块不会被 park；legacy `remote.session.modelCatalog()` 路径完整保留（离线测试用「只有 session face」的 mock 宿主验证：目录加载成功且只 fetch 一次）。
+
+**测试**：`node --check lib/client.js` 通过；离线测试套件逐文件全量运行，与基线**逐条一致**（唯一失败的 `test/v29-use-popup-cancel.mjs` 在未修改的原文件上同样复现，栈在宿主 `dsh-client-ui-commands` 包内：`TypeError: Class extends value undefined`，属既有问题，与本次改动无关）。`npm run typecheck` 的错误数与基线一致（工作区既有的 typings 缺失噪音）。
+
+**验证（真实宿主 DSH 0.4.0-rc.1）**：
+- 宿主日志中 `order must be a finite number` 归零——最后一条错误在重启边界**之前**，重启之后 0 条；
+- 设置页「配置不可用」0 处、「正在从宿主刷新模型目录…」0 处；
+- 三个角色模型字段各挂一个 datalist（id `cybernetics-models-{task,verify,triage}AgentModel`），各 **44** 条候选（`provider · provider/model` 形如 `zai-coding-cn/glm-4.5-air`），输入框已正确绑定 `list` 属性；
+- 三个已保存的模型值（`zai-coding-cn/glm-5.3-flash` / `zai-coding-cn/glm-5.3` / `zai-coding-cn/glm-5.3-flash`）原样未变，验证过程未误写任何配置。
+
+**生效手段**：`src/` 与 `lib/client.js` 均改动——需**重启宿主**（客户端模块图在宿主启动时构建）并刷新浏览器。（宿主对 `link:` 源插件按内容哈希提供 client.js，页面加载时重算 rev，因此浏览器刷新即可拿到新客户端；但宿主**进程**仍需重启才能让 `src/` 的服务端修复生效。）
+
 ## v0.40.0（2026-12-29）：内置厂商方案目录替换为四家 Lite 方案
 
 **变更**：内置预置方案注册表由「八家重量级厂商方案 + 两个 builtin 副本」（openai / claude / gemini / deepseek / kimi / qwen / minimax / glm / builtin-glm-light / builtin-deepseek-fast）整体替换为 **四个 Lite 方案**，命名统一为「厂商 Lite」：
